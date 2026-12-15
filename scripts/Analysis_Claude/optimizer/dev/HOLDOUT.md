@@ -305,3 +305,49 @@ evidence about the domain, not a field of good candidates.
 criterion — "which configurations can I not yet rule out?" — right for deciding where to spend
 more evaluations, but it would admit a merely-uncertain configuration here. `--select=ucb`
 reproduces the report's set.
+
+## Collating several held-out tests
+
+`--report` reads one store. With a handful of held-out trials against five fixed submissions the
+SE of a single setting's answer floors at ~0.0086 on the z scale (above), so expect no single
+setting to clear it. `dev/collate_holdout.R` asks the next question up — across every setting
+tested, is the optimized group better?
+
+```
+Rscript dev/collate_holdout.R                         # stores beside db_path / db_backup_path
+Rscript dev/collate_holdout.R --stores=~/holdouts     # a directory of stores copied off the node
+```
+
+It needs neither T3 nor the optimizer's store, so the usual way to run it is to copy the
+`holdout*_backup.sqlite` files to one directory and point `--stores=` at it.
+
+What it produces, in order:
+
+1. `state/holdout_collated.csv` / `.rds` — **the dataset**: one row per setting × configuration ×
+   held-out trial, carrying `group`, `score`, `n_test`, the Fisher `z` and its weight, the
+   trial's metadata and the configuration's method skeleton. `--out=` moves the prefix;
+   `_by_config.csv` and `_by_setting.csv` are written beside it.
+2. a per-setting table — the same model `--report` section 3 fits, one row each.
+3. the settings combined — inverse-variance meta-analysis over those estimates, fixed and random
+   effect, with a sign test for when a per-setting SE is itself shaky.
+4. a pooled mixed model over every row.
+
+Two things it has to get right that a naive `rbind` of six reports does not:
+
+- **The analysis unit is domain tag × CV scheme**, not the store. One store normally holds one
+  scheme, but a domain can be optimized under both, and pooling CV0 with CV00 inside one
+  comparison would be wrong.
+- **Seed rows are named by submission.** `--report` labels them `seed1`…`seed5` in hash order, so
+  `seed3` is a different submission in every store. The collation matches `config_hash` against
+  `seed_configs()` and writes `Prediction1`…`Prediction5`. Six distinct seed configurations
+  across a mix of CV0 and CV00 settings is correct: Prediction5 submitted a different model per
+  scheme.
+
+**Why both a meta-analysis and a pooled model.** The six per-setting estimates are independent in
+their trials and their contenders, but the **seed arm is the same five configurations in every
+setting**, so they share those five configuration effects and the meta-analysis p-values are
+mildly anti-conservative. The pooled model's `(1 | config_hash)` is what accounts for that, and
+its `setting:config_hash` term answers a question neither the per-setting reports nor the
+meta-analysis can: whether a configuration's standing travels between settings at all. If that
+interaction dominates `config_hash`, a configuration optimized on one setting is not a
+configuration for another — a finding in its own right, whatever the group term says.
