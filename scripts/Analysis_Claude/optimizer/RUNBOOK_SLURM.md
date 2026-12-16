@@ -670,6 +670,28 @@ OPTIMIZER_DOMAIN_SETTINGS=settings.local.24Crk_CV0.R nohup Rscript run_optimizer
 `read_domain_settings()` restricts such a file to keys that can *identify* a run, so it cannot
 also move the store or the cache: those stay in `settings.local.R`, shared by every setting.
 
+**Reference-only, to repair a domain whose `sd_config` has no pin.** When `report.md` says
+`shrunk on the FITTED sd_config (no reference estimate available)`, that domain's reference
+population is short of `reference_min_configs` and selection is ranking on the number the
+reference machinery exists to distrust — in the worst case a `sd_config` of 0, every
+configuration tied, and a holdout pool that is a random draw from thousands. Add one export:
+
+``` bash
+OPTIMIZER_REFERENCE_ONLY=1 OPTIMIZER_DOMAIN_SETTINGS=settings.local.24Crk_CV0.R \
+  nohup Rscript run_optimizer.R &
+```
+
+- It is **environment, not a settings file**, for the same reason `OPTIMIZER_DOMAIN_SETTINGS`
+  is: `sbatch --export=ALL` carries one export to all N workers and no launcher changes. A
+  domain file could not set it anyway — `read_domain_settings()` admits run-defining keys only.
+- **Budget ~80 evaluations per setting** (~4 per reference configuration to clear a threshold of
+  20), so six settings is ~480 — about a day at 22 workers, far less than an optimization run.
+- The rows **join the same run** as that domain's existing evaluations, so nothing needs
+  re-running afterwards: the next ordinary run, and `--report`, read them immediately.
+- Run it **per setting**, like any other domain work: one export per `settings.local.XYZ.R`.
+- Check it landed with `source=random_reference` in the iteration log, then with the estimator
+  line in `report.md` — `shrunk on sd_config X from the reference population` is the pass.
+
 **`t3multi` and `t3opt` must not run together.** Both want the same node-local store, and
 because the job names differ — deliberately, so neither queues behind the other — nothing stops
 you submitting both. `squeue -u "$USER"` first.

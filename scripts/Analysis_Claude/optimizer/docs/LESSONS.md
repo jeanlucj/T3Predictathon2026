@@ -1159,3 +1159,52 @@ had never been hard.
 
 **Lives in.** `R/store.R::.run_signature_keys`/`run_id_for`, `settings.R::run_identity`,
 SEARCH_ALGORITHM §13.
+
+### 46. The random-exploration gate was satisfied by another domain's surrogate
+
+`n_random_init` is a per-slice gate: `choose_config()` filters to universe + scheme + build and
+counts configurations with a finite `mean_score` in that slice. Phase 3 draws at random until the
+count is reached. Read on its own, that is exactly the behaviour wanted — each setting explores
+before it exploits.
+
+It never fired. **`random_init` has zero rows anywhere in the store.** The six build-0.9.0 runs
+targeted overlapping trial sets, and `filter_evals_to_universe()` keeps any evaluation whose
+*trial* is in the list, whoever produced it, so each slice arrived carrying another run's
+configurations:
+
+```
+f049059549ce  YTUrb25_CV0   9 tr | slice   972 cfgs | first seen BEFORE run start:  972 (100%)
+012ebb0bc57f  YTUrb25_CV00  9 tr | slice  1675 cfgs | first seen BEFORE run start: 1547 (92%)
+82dfc16200c3  25SVREC_CV00 24 tr | slice  2808 cfgs | first seen BEFORE run start: 2662 (95%)
+a642e32fc706  25SVREC_CV0  24 tr | slice  1287 cfgs | first seen BEFORE run start:  945 (73%)
+```
+
+`n_scored` was past 25 on step one of every run. The randomly-drawn population was then left to
+`reference_every`, which is itself applied only to the steps that reach Phase 3b — 168 draws in
+14,106 rows, 1 in 84 rather than 1 in 20, because Phase 2's unrationed `config_replication`
+floor returns before Phase 3b is reached and took 76% of the steps. Four of six domains held 3, 5, 7 and 12 randomly-drawn configurations against a
+`reference_min_configs` of 20, so `.reference_sd_config()` declined, shrinkage fell back to the
+fit's own `sd_config`, two of those fits returned **0.0000**, and every configuration in those
+domains tied at the grand mean. The holdout test then drew its "top" 20 configurations at random
+from 1,281 and 2,621 exact ties.
+
+**The error is the predicate, not the number.** "Has this slice explored enough?" was asked as
+"are there enough scored configurations?" The two coincide only in a store holding one domain,
+which is the case every test and every early run had. Raising `n_random_init` would have changed
+nothing: the gate was already satisfied before the run began.
+
+**Generalise.** When a budget is spent *conditionally*, state the condition in the unit the
+budget is denominated in. Here the budget was "random draws" and the condition was "scored
+configurations", and nothing in the store distinguished a draw from an inherited acquisition
+until `source` was added (#38). Had the gate counted what it spends — which is what
+`.reference_hashes(tagged_only = TRUE)` now does — the inheritance would have been visible as
+soon as the column existed, rather than two months later in a holdout result nobody could read.
+
+A second-order one: the fix is a *preamble*, and a preamble defers everything behind it. Phase 1c
+holds back the `config_replication` floor, the seeds' second evaluation included, for its ~80
+evaluations. Three tests asserting later phases on small fixtures failed on exactly that, which
+is why `reference_max_configs = 0` exists.
+
+**Lives in.** `R/optimizer.R::.reference_step` (Phase 1b/1c), `settings.R::reference_max_configs`
+/ `reference_only`, `tests/test_reference_gate.R`, `tests/test_reference_only.R`,
+SEARCH_ALGORITHM §5 Phase 1c and §11.

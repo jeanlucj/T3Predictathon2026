@@ -423,10 +423,46 @@ pool <- if (length(bl$base)) bl$base
   a lone worker alternates over time and N workers split without lockstep.
 - Within whichever pool is chosen, worker `w` takes entry `((w-1) mod |pool|) + 1`.
 
+### Phase 1c -- the gate: no search without a randomly-drawn population for THIS slice
+
+Before replication, acquisition or anything else, `.reference_step()` asks whether this slice has
+its own randomly-drawn configurations, counted as `.reference_hashes(tagged_only = TRUE)` — those
+whose **first row in the slice** was a random draw, so inherited rows cannot flatter the count.
+While it does not, every step is a fresh draw (`source = "random_init"`) or a top-up of one
+already drawn, carried to `max(config_replication, reference_replication)` evaluations before the
+next is drawn.
+
+It releases on the first of three conditions:
+
+| | |
+|---|---|
+| `reference_min_configs` (20) reached **and** `.reference_sd_config()` returns a usable value | the normal exit |
+| `reference_max_configs` (60) reached | the cap. The search proceeds whatever the estimate says, **including a genuine 0** — a domain whose configurations do not differ is a finding, not a reason to draw forever |
+| the estimate is declined for a reason more draws cannot fix | one distinct trial in the domain, or no lme4; `.blup_skip_reason()` names it. The other reasons it gives are what another draw addresses, so those keep drawing |
+
+`reference_max_configs = 0` turns the gate off entirely, as 0 disables `reference_every`.
+
+**Why this and not `n_random_init`.** That gate counts *scored* configurations in the slice, and a
+slice arrives pre-populated: universes overlap, `filter_evals_to_universe()` keeps any evaluation
+whose **trial** is in the list whoever produced it, and on the six build-0.9.0 runs **73–100% of
+each slice's configurations were first evaluated before that run started** — one of them 100%. So
+`n_scored` was past `n_random_init` on step one, Phase 3 never fired (`random_init` has zero rows
+anywhere in the store), and four of six domains sat at 3–12 randomly-drawn configurations against
+a floor of 20. An inherited, surrogate-chosen population satisfied a gate meant to be satisfied by
+random draws.
+
+**What it costs.** 20 × 4 = ~80 evaluations, two to three hours on 22 workers against a 3-day
+window. **What it defers**: the `config_replication` floor, for its duration — including the
+seeds' second evaluation. Deferred, not denied; Phase 2 catches up as soon as the gate releases.
+The alternative order was considered and is worse: on a pre-populated slice the floor has hundreds
+of inherited singletons to serve first, which is the starvation being fixed.
+
 ### Phase 3 -- random initialization
 
 Until `n_random_init` (25) distinct configurations have a finite `mean_score`, draw a fresh
 random configuration whose hash is not already in the slice. Logged as `source = "random_init"`.
+Now rarely the binding gate — Phase 1c is the stronger condition and runs first — but kept: it is
+run-defining under `run_identity = "experiment"`.
 
 ### Phase 3b -- the persistent reference rate
 
@@ -1099,6 +1135,45 @@ population **does** grow without bound: `reference_every` = 20 draws a fresh
 surrogate-independent configuration one iteration in twenty, forever. But it grows slowly in the
 unit that matters -- about one configuration per 20 evaluations, so roughly 500 evaluations to
 double a 25-configuration population -- which is why growth and the gate were added together.
+
+> **Measured on the build-0.9.0 rows (2026-12-16), and it is four times slower than that.**
+> `reference_every` is applied only to the steps that *reach* Phase 3b, and Phase 2's
+> unrationed `config_replication` floor returns before it. Of 14,106 rows: `replicate` 10,660
+> (76%), `acquisition_merf` 3,278, `random_reference` **168**, and `random_init` /
+> `random_fallback` **zero**. So 168/3,446 = 1 in 20.5 of the steps that got past replication --
+> the stated rate exactly, on a quarter of the steps, for an effective 1 in 84 overall. Six
+> domains then split those 168 draws, and four of them held **3, 5, 7 and 12** reference
+> configurations against a `reference_min_configs` of 20: no pin, `sd_config` fitted at 0.0000
+> in two of them, and every configuration tied at the grand mean. `n_random_init` spent nothing
+> because it is a one-time gate on a cumulative count and those runs restored a store already
+> past it. **`reference_only` (below) is the answer to this**; raising `reference_every` is not,
+> since the floor stays in front of it at any rate.
+
+### The gate, and `reference_only` -- two ways to get a population
+
+The durable fix is **Phase 1c** (§5): no search until the slice has `reference_min_configs`
+randomly-drawn configurations with replication behind them, capped at `reference_max_configs`.
+That makes the failure measured above self-correcting — a run restarting on a thin domain builds
+its population first.
+
+`reference_only` is the same step with the exit disabled, for repairing a domain whose
+evaluations are already in the store.
+
+### `reference_only` -- build the population and nothing else
+
+`settings$reference_only`, from `OPTIMIZER_REFERENCE_ONLY` in the environment, makes every step
+after the seeds a reference draw or a reference top-up: Phase 1b in `choose_config()` preempts
+replication, acquisition and the contender tier alike. Each configuration is carried to
+`max(config_replication, reference_replication)` evaluations **before** the next is drawn,
+because 20 configurations at one row each return a boundary 0 and are declined -- the same
+failure, reached a different way. Measured in simulate mode: 140 evaluations gave 34
+configurations at the 4-evaluation floor and a reference `sd_config` of 0.076 that survived the
+stability gate, i.e. **~4 evaluations per reference configuration, ~80 to clear the threshold**.
+
+It is search policy, not a run-defining key, so the rows land in the *same* run as the
+evaluations already there -- a reference population in a run of its own would be read by no one.
+`tests/test_reference_only.R` asserts the surrogate is never consulted, the threshold is
+reached, the floor is behind each configuration, and `.reference_sd_config()` stops declining.
 Growth is what eventually makes the gate moot; until then the gate is what protects a run whose
 reference population is still thin. Neither helps the runs below retroactively.
 
@@ -1236,6 +1311,10 @@ about the current code, not a recommendation.
 20. **The persistent reference rate spends the acquisition budget, not the replication budget.**
     Phase 3b sits after replication and before acquisition, so `reference_every = 20` costs 5%
     of the steps that would otherwise have gone to EI, and 0% of the `config_replication` floor.
+    **Which is also why it is nearly inert**: those steps are a quarter of the total, so the
+    stated 1-in-20 is 1-in-84 of the run, and four of six real domains never reached
+    `reference_min_configs` (§11, Measured). `reference_only` exists because no value of
+    `reference_every` fixes that -- the unrationed floor returns first at any rate.
 21. **Reference replication is rationed; the `config_replication` floor is not.** A reference
     configuration short of `reference_replication` joins `extra`, the tier `replicate_every`
     rations, so a large `reference_replication` cannot starve the search (§11).

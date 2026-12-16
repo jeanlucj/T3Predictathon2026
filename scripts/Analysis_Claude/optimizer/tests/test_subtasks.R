@@ -2257,6 +2257,9 @@ cat("choose_config (config_replication) and the trial it is paired with\n")
 dbp7 <- tempfile(fileext = ".sqlite"); con7 <- open_store(dbp7)
 cset <- function(w = 1, cr = 2, tr = 1) modifyList(optimizer_settings(),
   list(simulate = TRUE, optimize_scheme = "CV00", config_replication = cr,
+       # The Phase 1c gate is OFF here: this block is the oracle for a LATER phase, and
+       # these fixtures hold no randomly-drawn configurations for the gate to count.
+       reference_max_configs = 0L,
        trial_replication = tr, worker_id = as.character(w)))
 put <- function(cfg, trial, scheme = "CV00", score = 0.3)
   store_eval(con7, cfg, trial, scheme, score, 40L, "ok", build = OPTIMIZER_BUILD)
@@ -2445,6 +2448,10 @@ local({
   source(here::here("run_optimizer.R"))
   st <- modifyList(optimizer_settings(), list(
     simulate = TRUE, optimize_scheme = "CV0", max_iters = 40, n_random_init = 10, ntree = 40,
+    # Phase 1c OFF: this is the oracle for the config_replication ramp, and the gate DEFERS
+    # that floor for its duration -- 40 iterations would all be spent in the preamble, with
+    # the seeds still at one evaluation each.
+    reference_max_configs = 0L,
     db_path = tempfile(fileext = ".sqlite"), stop_file = tempfile(),
     report_path = tempfile(fileext = ".md"), log_dir = tempdir(), cache_dir = tempdir(),
     db_backup_path = NULL, cache_backup_dir = NULL, cache_ready_file = NULL,
@@ -2792,7 +2799,7 @@ local({
 local({
   sset <- function(m) modifyList(optimizer_settings(),
     list(simulate = TRUE, optimize_scheme = "CV00", surrogate_method = m,
-         n_random_init = 6, surrogate_min_obs = 6,
+         n_random_init = 6, surrogate_min_obs = 6, reference_max_configs = 0L,
          trial_replication = 1, config_replication = 1))
   dbm <- tempfile(fileext = ".sqlite"); cm <- open_store(dbm)
   set.seed(404)
@@ -2867,7 +2874,7 @@ local({
   # the row count and one below.
   sset <- function(mo) modifyList(optimizer_settings(),
     list(simulate = TRUE, optimize_scheme = "CV00", surrogate_method = "pooled",
-         n_random_init = 6, surrogate_min_obs = mo,
+         n_random_init = 6, surrogate_min_obs = mo, reference_max_configs = 0L,
          trial_replication = 1, config_replication = 1))
   dbm <- tempfile(fileext = ".sqlite"); cm <- open_store(dbm)
   set.seed(77)

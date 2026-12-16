@@ -177,7 +177,31 @@ domains in one job". A single run under one of those settings files needs no pla
     that did not survive resampling.
   - `src=random_reference` in the iteration log -- the persistent exploration rate (one step in
     `reference_every`), which keeps the reference population growing after `n_random_init` is
-    spent. If you never see it, check `reference_every`.
+    spent. If you never see it, check `reference_every`. **Expect to see it rarely**: the rate
+    applies to the steps that reach Phase 3b, and the unrationed `config_replication` floor
+    returns before it, so on the 0.9.0 rows it was 1 step in 84 rather than 1 in 20 and four of
+    six domains never reached `reference_min_configs`. To fix that domain, run it in
+    reference-only mode:
+
+    ``` bash
+    OPTIMIZER_REFERENCE_ONLY=1 OPTIMIZER_DOMAIN_SETTINGS=settings.local.XYZ.R \
+      nohup Rscript run_optimizer.R &
+    ```
+
+    Every step after the seeds then draws a fresh configuration or tops one up to
+    `max(config_replication, reference_replication)`; budget ~4 evaluations per reference
+    configuration, so ~80 to clear a `reference_min_configs` of 20. The rows join the SAME run
+    (it is policy, not a run-defining key), so the next ordinary run reads them.
+    `docs/SEARCH_ALGORITHM.md` §11.
+  - `- reference population: N configuration(s) (floor 20, cap 60); building` in `report.md` --
+    the run is in the **Phase 1c gate**, drawing at random and not yet searching. This is the one
+    state where an empty acquisition log is correct rather than a stall. A new run on a domain
+    with no randomly-drawn configurations of its own starts here and spends ~80 evaluations
+    (two to three hours on 22 workers) before any search, and the `config_replication` floor --
+    the seeds' second evaluation included -- waits for it. `usable` means the gate is behind you;
+    `CAPPED` means it gave up at `reference_max_configs` and is searching on the fitted
+    `sd_config` anyway, which for a genuinely flat domain is the right answer.
+    `reference_max_configs = 0` disables the gate.
   - `replication backlog: A base, B contender` -- the `base` floor preempts the contender
     tier, so if A is rarely 0 no configuration is being pinned down.
 

@@ -276,6 +276,26 @@ optimizer_settings <- function(local_overrides = TRUE, extra = NULL) {
     # changes an estimate derived from rows, not what any row means.
     sd_config_source      = "reference",
     reference_min_configs = 20,  # reference configs required before that estimate is trusted
+    # The CAP on the gate above (R/optimizer.R Phase 1c). Having reached
+    # reference_min_configs the gate keeps drawing while .reference_sd_config() still declines,
+    # because 20 configurations are a floor on the COUNT and say nothing about whether the
+    # estimate off them survives its stability check. This is where that stops: past this many
+    # randomly-drawn configurations the search proceeds whatever the estimate says, including a
+    # genuine 0 -- a domain whose configurations really do not differ is a finding, not a
+    # reason to draw forever. 3x the floor by default, which is ~240 evaluations at
+    # reference_replication = 4.
+    #
+    # THE FLOOR WINS if this is set below it: the effective cap is
+    # max(reference_min_configs, reference_max_configs), because the floor is a requirement and
+    # this is only a ceiling on open-ended drawing. Validating the pair against each other
+    # instead would refuse a perfectly good `reference_min_configs = 500` for a setting nobody
+    # changed.
+    #
+    # 0 TURNS THE GATE OFF -- the search starts immediately, whatever the randomly-drawn
+    # population looks like -- as 0 disables reference_every and reference_stability_draws. That
+    # is pre-2026-12-16 behaviour, and what a caller exercising a later phase on a small fixture
+    # wants (tests/test_subtasks.R).
+    reference_max_configs = 60,
     # The reference sd_config becomes a FIXED prior with no allowance for its own uncertainty,
     # and it is fitted on ~20-odd configurations with one or two rows each, so it can be large,
     # confident and meaningless. Each draw refits on two thirds of the reference
@@ -300,6 +320,29 @@ optimizer_settings <- function(local_overrides = TRUE, extra = NULL) {
     # tier of .replication_backlog(), never the unrationed floor, so a large value here cannot
     # starve the search. <= config_replication disables it.
     reference_replication = 4,
+    # REFERENCE-ONLY MODE. The run does nothing but build the reference population: every step
+    # draws a fresh random configuration, or tops one up to the replication floor, and the
+    # surrogate is never consulted. For a domain whose reference population never reached
+    # reference_min_configs, so .reference_sd_config() declines and selection falls back to the
+    # fitted sd_config it exists to distrust.
+    #
+    # WHY A SEPARATE MODE AND NOT A BIGGER reference_every. That rate is applied only to steps
+    # that REACH phase 3b, and the unrationed config_replication floor in phase 2 returns before
+    # it: on the 0.9.0 rows, 76% of steps went to replication and the reference draws are 1 in
+    # 20.5 of the remainder -- exactly the stated rate, on a quarter of the steps. Even
+    # reference_every = 2 would leave the floor in front of it.
+    #
+    # It is search POLICY, so it is not in .RUN_SIGNATURE_KEYS_TARGET: the rows land in the SAME
+    # run as the evaluations already there, which is the whole point -- a reference population
+    # in a run of its own would be read by no one.
+    #
+    # Environment, not a settings file, for the reason OPTIMIZER_DOMAIN_SETTINGS is: workers
+    # launch as a bare `Rscript run_optimizer.R` and sbatch --export=ALL carries one export to
+    # all N of them. Anything but 0/false/no/off turns it on.
+    reference_only = {
+      v <- tolower(trimws(Sys.getenv("OPTIMIZER_REFERENCE_ONLY")))
+      nzchar(v) && !(v %in% c("0", "false", "no", "off"))
+    },
     # The two halves of LESSONS #19, both applying in simulate mode as well. 1 disables either.
     # Both are the BASE of a schedule that rises as the store grows -- see .trial_target() and
     # the replication backlog in R/optimizer.R.
@@ -464,6 +507,10 @@ optimizer_settings <- function(local_overrides = TRUE, extra = NULL) {
     if (length(v) != 1L || is.na(v) || v < 0L)
       stop(nm, " must be a single integer >= 0 -- got: ", paste(s[[nm]], collapse = ", "))
   }
+  if (length(s$reference_only) != 1L || !is.logical(s$reference_only) ||
+      is.na(s$reference_only))
+    stop("reference_only must be a single TRUE or FALSE -- got: ",
+         paste(s$reference_only, collapse = ", "))
   if (length(s$contender_rule) != 1L || !(s$contender_rule %in% c("racing", "point")))
     stop("contender_rule must be one of racing, point -- got: ",
          paste(s$contender_rule, collapse = ", "))
@@ -477,7 +524,7 @@ optimizer_settings <- function(local_overrides = TRUE, extra = NULL) {
       stop(nm, " must be a single finite number >= 0 -- got: ",
            paste(s[[nm]], collapse = ", "))
   }
-  for (nm in c("n_parents", "n_elites", "reference_min_configs")) {
+  for (nm in c("n_parents", "n_elites", "reference_min_configs", "reference_max_configs")) {
     v <- suppressWarnings(as.integer(s[[nm]]))
     if (length(v) != 1L || is.na(v) || v < 1L)
       stop(nm, " must be a single integer >= 1 -- got: ", paste(s[[nm]], collapse = ", "))

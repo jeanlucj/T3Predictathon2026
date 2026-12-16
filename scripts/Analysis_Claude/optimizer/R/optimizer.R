@@ -869,6 +869,94 @@ choose_trial <- function(con, settings, conn = NULL, cfg_hash = NULL, universe =
 # `universe`: eligible trial ids for the target domain (NULL in simulate mode), passed on to
 # .replication_backlog(). `replicate = FALSE` skips the replication phase, for a caller whose
 # replication pick turned out to have no trial left.
+# One step of building the randomly-drawn ("reference") population for THIS slice: a fresh
+# random configuration, or a top-up of one already drawn. NULL means the population is adequate
+# and the caller should get on with the search.
+#
+# WHY A GATE ON THIS AND NOT ON `n_random_init`. That gate counts SCORED configurations in the
+# slice, and a slice arrives pre-populated: universes overlap, filter_evals_to_universe() keeps
+# any evaluation whose TRIAL is in the list whoever produced it, and on the six 0.9.0 runs 73-100%
+# of each slice's configurations were first evaluated before that run started (one was 100%). So
+# n_scored is past n_random_init on step one, Phase 3 never fires -- `random_init` has zero rows
+# anywhere in the store -- and the randomly-drawn population stays at the 3 to 12 configurations
+# the persistent rate managed, against a reference_min_configs of 20. An inherited,
+# surrogate-chosen population satisfied a gate meant to be satisfied by random draws.
+#
+# WHY TOP UP BEFORE DRAWING MORE. .reference_sd_config() fits a variance component. Twenty
+# configurations with one row each return a boundary 0 and are declined, so reaching the count
+# without replication behind it buys nothing. Each configuration is carried to
+# max(config_replication, reference_replication) evaluations before the next is drawn.
+#
+# `force` is reference-only mode: never satisfied, so every step after the seeds is a draw or a
+# top-up.
+.reference_step <- function(evals, settings, universe, done_hashes, force = FALSE,
+                            replicate = TRUE) {
+  int <- function(x, d) { v <- suppressWarnings(as.integer(x %||% d))
+    if (!length(v) || is.na(v)) as.integer(d) else v }
+  cr <- int(settings$config_replication, 1L)
+  rr <- int(settings$reference_replication, 0L)
+  floor_n <- max(1L, cr, rr)
+  ref <- if (nrow(evals)) .reference_hashes(evals, settings, tagged_only = TRUE) else character()
+
+  if (!force) {
+    mn <- max(1L, int(settings$reference_min_configs, 20L))
+    mx <- int(settings$reference_max_configs, 3L * mn)
+    # reference_max_configs = 0 turns the gate OFF, the same way 0 disables reference_every and
+    # reference_stability_draws. Checked before the floor-wins rule below, which would otherwise
+    # lift a deliberate 0 back to the floor.
+    if (mx <= 0L) return(NULL)
+    # The floor is a requirement and this is only a ceiling on open-ended drawing, so the floor
+    # wins when the two disagree.
+    mx <- max(mn, mx)
+    # Past the cap the search proceeds whatever the estimate says, including a genuine 0: a
+    # domain whose configurations do not differ is a finding, not a reason to draw forever.
+    if (length(ref) >= mx) return(NULL)
+    if (length(ref) >= mn) {
+      # Only between the floor and the cap is this computed here, so the duplicate call
+      # aggregate_scores() makes on the same step is bounded to that window -- 26 small fits
+      # against a ~29 min evaluation.
+      fw <- .fisher_weights(evals, .min_test(settings), .weight_cap(settings))
+      if (is.finite(.reference_sd_config(fw, settings))) return(NULL)
+      # Declined for a reason MORE DRAWS CANNOT FIX -- a single trial in the domain, or no
+      # lme4 -- so drawing to the cap would spend the budget on nothing. The other reasons
+      # .blup_skip_reason() gives (too few configs, no trial with two configs) are exactly
+      # what another draw addresses, so those keep drawing.
+      why <- .blup_skip_reason(fw[fw$config_hash %in% ref, , drop = FALSE])
+      if (!is.null(why) && (grepl("1 distinct trial", why) || grepl("lme4", why)))
+        return(NULL)
+    }
+  }
+
+  # `replicate = FALSE` is run_optimizer.R's retry after a replication pick had no trial left
+  # (run_optimizer.R:53). Honouring it is not optional: re-proposing the same exhausted
+  # configuration makes the retry return the same answer and the iteration is idled instead of
+  # spent exploring -- which is the saturated-domain end state, not an error.
+  if (isTRUE(replicate) && length(ref) && nrow(evals)) {
+    per <- evals |>
+      dplyr::filter(config_hash %in% ref) |>
+      dplyr::group_by(config_hash) |>
+      dplyr::summarise(n_eval = dplyr::n(), n_trial = dplyr::n_distinct(trial_id),
+                       .groups = "drop")
+    # A configuration already run on every eligible trial cannot earn another evaluation, the
+    # same guard .replication_backlog() applies -- without it this livelocks on a configuration
+    # it can no longer replicate.
+    if (length(universe)) per <- dplyr::filter(per, n_trial < length(universe))
+    owed <- sort(per$config_hash[per$n_eval < floor_n])
+    if (length(owed)) {
+      i <- ((.worker_index(settings) - 1L) %% length(owed)) + 1L
+      json <- evals$config_json[match(owed[i], evals$config_hash)]
+      # "replicate", not a draw: `source` names the phase that PROPOSED the configuration, and
+      # .reference_hashes() reads it from each configuration's FIRST row only. Tagging a top-up
+      # as a draw would leave the log unable to say how many configurations the population holds.
+      return(list(cfg = config_from_json(json), source = "replicate"))
+    }
+  }
+  # random_init for the gate, random_reference for the mode: both count as reference draws
+  # (.REFERENCE_SOURCES) and are kept apart only so the log says which spent the step.
+  list(cfg = fresh_random(done_hashes),
+       source = if (force) "random_reference" else "random_init")
+}
+
 choose_config <- function(con, settings, universe = NULL, replicate = TRUE) {
   # The store is global; this optimization only learns from its own universe. Filtering here
   # scopes EVERYTHING downstream -- seeds, the done/avoid set, aggregation, the surrogate, and
@@ -897,6 +985,24 @@ choose_config <- function(con, settings, universe = NULL, replicate = TRUE) {
     i <- ((.worker_index(settings) - 1L) %% length(undone)) + 1L  # wraps past the seed count
     return(list(cfg = undone[[i]], source = paste0("seed:", names(undone)[i])))
   }
+
+  # Phase 1b: REFERENCE-ONLY mode -- build the randomly-drawn population and nothing else.
+  if (isTRUE(settings$reference_only))
+    return(.reference_step(evals, settings, universe, done_hashes, force = TRUE,
+                           replicate = replicate))
+
+  # Phase 1c: the gate. No search until this slice has its own randomly-drawn population,
+  # because every score-level estimate downstream is shrunk and ranked on an sd_config taken
+  # from it; without one the shrinkage falls back to the fit's own estimate, which is what
+  # collapses as the search concentrates (0.0000 on two of the six 0.9.0 runs, every
+  # configuration then tied at the grand mean).
+  #
+  # Ahead of replication, so the inherited rows' config_replication floor waits for it: the
+  # preamble is ~80 evaluations at the default 20 x 4, two to three hours on 22 workers against
+  # a 3-day window, and ranking those inherited rows before there is anything to rank them with
+  # is the thing being fixed.
+  ref_step <- .reference_step(evals, settings, universe, done_hashes, replicate = replicate)
+  if (!is.null(ref_step)) return(ref_step)
 
   agg <- aggregate_scores(evals, settings)
   n_scored <- sum(is.finite(agg$mean_score))
