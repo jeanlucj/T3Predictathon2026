@@ -56,6 +56,7 @@ followed by its own held-out test.
 | `t3multi_ceres.sh` | the `sbatch` script and the driver. For each row of `../multiple_settings.R`: launch the workers with `OPTIMIZER_DOMAIN_SETTINGS` set to that row's settings file, let them run for that row's days, stop them, then run `dev/run_holdout.sh` on that row's holdouts. Measures its own remaining wall clock before each setting and shortens or stops rather than being cut off mid-test. |
 | `lib_submit_multiple.sh` | the submission mechanism. Source it, call `submit_multiple`. Reuses `lib_submit.sh`'s `_renviron_get`. |
 | `submit_multiple.local.sh.example` | copy to `submit_multiple.local.sh` (untracked). Values only, like `submit.local.sh.example`. |
+| `submit_reference.sh` | a REFERENCE-ONLY campaign: the same driver with `OPTIMIZER_REFERENCE_ONLY=1`, `MULTI_SKIP_HOLDOUT=1` and its own plan, for domains whose randomly-drawn population is too thin to estimate `sd_config` from (SEARCH_ALGORITHM §11). `--check` runs the preflight alone and names which of the four GITIGNORED prerequisites is missing — `submit_multiple.local.sh`, `optimizer.sif`, the `settings.local.*.R` the plan names, `.Renviron` — since a fresh cluster checkout has none of them and each fails as "nothing happened". `--init` writes a starter plan. Overrides the 3-week `--time` with one day unless you pass your own. |
 
 Validate the plan before committing an allocation to it —
 `Rscript tools/plan_multiple.R --check` prints the sequence, the wall-clock arithmetic, and
