@@ -31,3 +31,6 @@ container/submit_multiple.local.sh
 # like the settings.local.*.R files it names -- it is a description of one campaign, not of the
 # method. Copy multiple_settings.R.example to create it.
 multiple_settings.R
+# A named campaign's plan, e.g. multiple_settings.reference.R for container/submit_reference.sh
+# (PLAN_NAME selects it). Same reasoning; the pattern does not match the tracked .R.example.
+multiple_settings.*.R

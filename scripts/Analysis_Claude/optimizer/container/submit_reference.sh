@@ -10,18 +10,28 @@
 #
 # Extra arguments go through to sbatch: --qos=debug, --ntasks=8, and so on.
 #
-# WHAT IT IS, MECHANICALLY. Four environment variables and a call to submit_multiple.local.sh:
+# WHAT IT IS, MECHANICALLY. Four environment variables, a computed --time, and a call to
+# submit_multiple.local.sh:
 #
 #   MULTIPLE_SETTINGS=<plan>              which settings run, in sequence
 #   MULTI_SKIP_HOLDOUT=1                  no holdout test after each (and no 24 h reserve held)
 #   OPTIMIZER_REFERENCE_ONLY=1            draw, never search
 #   APPTAINERENV_OPTIMIZER_REFERENCE_ONLY=1   same, if the site defaults apptainer to --cleanenv
+#   --time=<computed>                     from the plan, by tools/plan_multiple.R --time-needed
 #
-# There is nothing else to it -- which is why --check exists. Four of the files this needs are
-# GITIGNORED, so a fresh checkout on a cluster has none of them, and a missing one fails in a
-# way that looks like nothing happened: submit_multiple.local.sh (your account and sizing),
-# optimizer.sif (the image), the settings.local.*.R the plan names, and .Renviron. --check
-# names whichever is missing instead of letting sbatch or the job find out.
+# THE ALLOCATION IS COMPUTED, AND A PLAN THAT CANNOT FIT IS NOT SUBMITTED. This script used to
+# append a flat --time=1-00:00:00 whatever the plan asked for. On 2026-12-17 that bought ONE of
+# four settings: the first window ran its 12 h, one worker then held the stop barrier for a
+# further 8.25 h finishing a 22 h evaluation, and the driver refused to start setting 2 with
+# under MULTI_MIN_OPT_HOURS left. --time now comes from the plan's own arithmetic -- windows,
+# plus a per-setting stop-barrier allowance, against the plan's `max_wall_days` -- and when the
+# total will not fit, the preflight says what to change and submits nothing. An explicit --time
+# in the arguments still wins, and is warned about when it is shorter than the computed value.
+#
+# Four of the files this needs are GITIGNORED, so a fresh checkout on a cluster has none of
+# them, and a missing one fails in a way that looks like nothing happened: submit_multiple.local.sh
+# (your account and sizing), optimizer.sif (the image), the settings.local.*.R the plan names,
+# and .Renviron. --check names whichever is missing instead of letting sbatch or the job find out.
 
 set -euo pipefail
 
@@ -68,6 +78,15 @@ if [ "$mode" = init ]; then
 # refused two of these settings. Do not go below 0.1 d: MULTI_MIN_OPT_HOURS defaults to 2, and
 # the driver refuses to start a setting with less than that left.
 days_per_setting <- 0.25
+
+# The --time this campaign is submitted with is computed from the three terms below, NOT from a
+# fixed default. barrier_hours is the allowance per setting for the stop barrier: at the end of
+# each window the driver waits for every worker to finish the evaluation it is inside, and on
+# 0.9.0 rows the median evaluation is 9 min while 0.1% run past 34 h. max_wall_days is the site
+# ceiling; a plan needing more than it is refused rather than submitted to die part-way.
+#   Rscript tools/plan_multiple.R --file=multiple_settings.reference.R --skip-holdout --time-needed
+barrier_hours <- 24
+max_wall_days <- 21
 
 setting_file_names_holdouts <- list(
   list(setting_file_name = "settings.local.25SVREC_CV0.R",
@@ -150,6 +169,50 @@ else
   [ "$miss" -eq 0 ] || say "      copy them from wherever you wrote them; git pull will not bring them"
 fi
 
+# ---- the allocation, from the plan ----------------------------------------
+# Computed HERE, in the preflight, so --check reports it and a plan that cannot fit is a FAIL
+# rather than a job that dies part-way. tools/plan_multiple.R --time-needed prints one
+# D-HH:MM:SS line on stdout and its breakdown on stderr, and exits non-zero when the plan
+# exceeds its own max_wall_days.
+#
+# R lives in the IMAGE, not on the login node, so the computation is run through apptainer --
+# the same R that will read this plan when the job starts. A host Rscript is the fallback, and
+# may well lack tidyverse, so it is tried second. Neither available is a FAIL and not a guess:
+# the whole point here is to stop defaulting the wall clock.
+run_plan_r() {
+  if [ -f "$sif" ] && command -v apptainer >/dev/null 2>&1; then
+    apptainer exec --bind "$repo:$repo" "$sif" \
+      bash -c "cd '$repo' && Rscript $*" && return 0
+    return $?
+  fi
+  if command -v Rscript >/dev/null 2>&1; then
+    # bash -c in BOTH branches, so the command string is quoted the same way either way: a
+    # `cd` subshell would hand R the surrounding single quotes as part of the file name.
+    bash -c "cd '$repo' && Rscript $*" && return 0
+    return $?
+  fi
+  return 127
+}
+
+PLAN_TIME=""
+if [ -f "$plan" ]; then
+  # lib_apptainer.sh puts apptainer on PATH where the site needs `module load`; a failure here
+  # is not fatal, because the host-Rscript fallback below may still work.
+  . "$here/lib_apptainer.sh" 2>/dev/null || true
+  ensure_apptainer >/dev/null 2>&1 || true
+  # stdout is captured, stderr is not: the breakdown (and the refusal, when there is one)
+  # reaches the terminal as it is produced, and only the --time value lands in the variable.
+  PLAN_TIME="$(run_plan_r "tools/plan_multiple.R --file='$PLAN_NAME' --skip-holdout --time-needed" || true)"
+  PLAN_TIME="$(printf '%s' "$PLAN_TIME" | tr -d '[:space:]')"
+  case "$PLAN_TIME" in
+    [0-9]*-[0-9][0-9]:[0-9][0-9]:[0-9][0-9]) ok "allocation from the plan: --time=$PLAN_TIME" ;;
+    "") bad "could not compute the allocation from $PLAN_NAME -- nothing submitted"
+        say "      the message above says why; re-run it yourself with"
+        say "      Rscript tools/plan_multiple.R --file=$PLAN_NAME --skip-holdout --time-needed" ;;
+    *)  bad "plan_multiple.R --time-needed returned '$PLAN_TIME', which is not an sbatch --time" ;;
+  esac
+fi
+
 [ -d "$oh/logs" ] || [ -z "$oh" ] || warn "no $oh/logs yet -- the submit wrapper creates it"
 
 # Neither a plan nor an optimizer job may be running: --dependency=singleton holds a second
@@ -186,13 +249,18 @@ export OPTIMIZER_REFERENCE_ONLY=1
 export APPTAINERENV_OPTIMIZER_REFERENCE_ONLY=1
 
 # submit_multiple.local.sh asks for 3 weeks, which is right for an optimization campaign and
-# absurd for this one -- it would queue behind everything for a job that wants a day. sbatch
-# takes the LAST --time, and lib_submit_multiple.sh puts "$@" after its own, so this overrides
-# without editing the gitignored file. A --time in the arguments wins over this.
+# wrong for this one in both directions -- it would queue behind everything, and a flat default
+# in its place is what truncated the 2026-12-17 campaign. sbatch takes the LAST --time, and
+# lib_submit_multiple.sh puts "$@" after its own, so appending the plan's own figure overrides
+# TIME without editing the gitignored file. A --time in the arguments still wins.
 case " ${args[*]-} " in
-  *" --time"*) : ;;
-  *) args+=(--time=1-00:00:00)
-     say "--time=1-00:00:00 (override by passing your own --time)" ;;
+  *" --time"*)
+     own="$(printf '%s\n' ${args[@]+"${args[@]}"} | sed -n 's/^--time=//p' | tail -1)"
+     warn "using your --time=$own rather than the plan's $PLAN_TIME"
+     say "      the plan needs $PLAN_TIME; a shorter allocation drops its last settings"
+     ;;
+  *) args+=(--time="$PLAN_TIME")
+     say "--time=$PLAN_TIME, computed from $PLAN_NAME (override by passing your own --time)" ;;
 esac
 
 echo "submitting:"
