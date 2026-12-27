@@ -52,7 +52,7 @@ The chain:
 1. **Settings:** it builds the effective settings.
 2. **Run id:** `run_id_for()` hashes the run-defining ones (`.RUN_SIGNATURE_KEYS` in
    `R/store.R`: `optimize_scheme`, `target_domain`, `focal_trait_db_id`, `min_trial_acc`, the
-   replication settings, `replicate_every`, `contender_z`, `n_random_init`, `simulate`) plus the
+   replication settings, `replicate_every`, `contender_z`, `simulate`) plus the
    build.
 3. **Lookup:** that id is looked up in the store's `runs` table, whose row holds the run's pinned
    trial universe.

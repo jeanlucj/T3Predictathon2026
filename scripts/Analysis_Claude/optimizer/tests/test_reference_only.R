@@ -3,12 +3,11 @@
 # settings$reference_only: the run builds the reference population and nothing else.
 # Run: Rscript tests/test_reference_only.R
 #
-# The failure it guards against is the one measured on the real store: `reference_every` is
-# applied only to the steps that REACH phase 3b, and the unrationed config_replication floor
-# returns before it, so the reference population grows at a fraction of the stated rate and
-# .reference_sd_config() declines for want of reference_min_configs. This asserts the mode
-# reaches that threshold WITH replication behind each configuration -- 20 configurations at one
-# row each return a boundary 0 and are declined just the same.
+# The mode exists to TOP UP a domain whose reference population is short of
+# n_random_reference_configs, so .reference_sd_config() declines and selection falls back to the
+# fitted sd_config it exists to distrust. This asserts the mode reaches that target WITH
+# replication behind each configuration -- configurations at one row each return a boundary 0
+# and are declined just the same.
 
 library(tidyverse)
 here::i_am("tests/test_reference_only.R")
@@ -18,15 +17,13 @@ source(here::here("run_optimizer.R"))   # defines run_optimizer(); does not auto
 
 set.seed(11)
 
-CR <- 2L; RR <- 4L; MIN_CFG <- 20L
+CR <- 2L; RR <- 4L; WANT <- 20L
 settings <- modifyList(optimizer_settings(), list(
   simulate           = TRUE,
   reference_only     = TRUE,
   config_replication = CR,
   reference_replication = RR,
-  reference_min_configs = MIN_CFG,
-  reference_every    = 20,          # irrelevant in this mode; left at its default on purpose
-  n_random_init      = 25,
+  n_random_reference_configs = WANT,
   db_path     = tempfile(fileext = ".sqlite"),
   stop_file   = tempfile(),
   report_path = tempfile(fileext = ".md"),
@@ -40,7 +37,7 @@ run_optimizer(settings)
 con   <- open_store(settings$db_path)
 evals <- read_evals(con)
 fw    <- .fisher_weights(evals, .min_test(settings), .weight_cap(settings))
-ref   <- .reference_hashes(fw, settings, tagged_only = TRUE)
+ref   <- .reference_hashes(fw, settings)
 
 src   <- dplyr::count(evals, source, sort = TRUE)
 nev   <- evals |> dplyr::filter(config_hash %in% ref) |> dplyr::count(config_hash)
@@ -48,7 +45,7 @@ nev   <- evals |> dplyr::filter(config_hash %in% ref) |> dplyr::count(config_has
 cat("\n================ REFERENCE-ONLY RESULT ================\n")
 cat(sprintf("evaluations stored:     %d\n", nrow(evals)))
 print(src)
-cat(sprintf("reference configs:      %d (threshold %d)\n", length(ref), MIN_CFG))
+cat(sprintf("reference configs:      %d (threshold %d)\n", length(ref), WANT))
 cat(sprintf("evals per reference cfg: min %d, median %.1f, max %d (floor %d)\n",
             min(nev$n), stats::median(nev$n), max(nev$n), floor_n))
 
@@ -62,12 +59,12 @@ if (length(bad)) {
       paste(bad, collapse = ", "), "\n", sep = ""); fail <- 1L
 }
 # 2. The population reaches the threshold that gates .reference_sd_config().
-if (length(ref) < MIN_CFG) {
+if (length(ref) < WANT) {
   cat(sprintf("\nFAIL: %d reference configs after %d evaluations, needs %d\n",
-              length(ref), nrow(evals), MIN_CFG)); fail <- 1L
+              length(ref), nrow(evals), WANT)); fail <- 1L
 }
-# 3. Replication behind each one, which is the half that a bigger reference_every would miss.
-#    All but the configuration in flight when the budget ran out should be at the floor.
+# 3. Replication behind each one, which reaching the count alone would miss. All but the
+#    configuration in flight when the budget ran out should be at the floor.
 if (sum(nev$n >= floor_n) < length(ref) - 1L) {
   cat(sprintf("\nFAIL: only %d of %d reference configs reached the %d-evaluation floor\n",
               sum(nev$n >= floor_n), length(ref), floor_n)); fail <- 1L

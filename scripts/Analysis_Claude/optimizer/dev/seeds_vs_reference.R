@@ -81,8 +81,7 @@ for (i in seq_len(nrow(sel))) {
   if (!nrow(sl)) next
   fw     <- .fisher_weights(sl, .min_test(s), .weight_cap(s))
   seed_h <- vapply(seed_configs(s$optimize_scheme), config_hash, character(1))
-  # tagged_only = FALSE: on rows written before `source` was stored the population is inferred
-  # from arrival order, which is what .reference_sd_config() does and is exact for one run.
+  # A recorded `source` tag is required, so rows written before 2026-11-03 contribute nothing.
   ref    <- setdiff(tryCatch(.reference_hashes(fw, s), error = function(e) character()), seed_h)
   if (!length(ref)) next
   agg    <- aggregate_scores(sl, s)

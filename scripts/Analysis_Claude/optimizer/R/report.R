@@ -202,19 +202,18 @@ write_report <- function(con, settings) {
     # FIRST row in this slice was a random draw, so inherited rows do not flatter it.
     local({
       fw  <- .fisher_weights(evals, .min_test(settings), .weight_cap(settings))
-      ref <- tryCatch(.reference_hashes(fw, settings, tagged_only = TRUE),
-                      error = function(e) character())
-      mn  <- suppressWarnings(as.integer(settings$reference_min_configs %||% 20L))
-      # The floor wins over a lower cap, exactly as .reference_step() resolves it.
-      mx  <- max(mn, suppressWarnings(as.integer(settings$reference_max_configs %||% 3L * mn)))
+      ref <- tryCatch(.reference_hashes(fw, settings), error = function(e) character())
+      # Counted as .reference_step() counts it: usably scored, not merely drawn.
+      scored <- dplyr::n_distinct(fw$config_hash[fw$.usable & fw$config_hash %in% ref])
+      want <- suppressWarnings(as.integer(settings$n_random_reference_configs %||% 20L))
       vc  <- attr(agg, "var_comps")
       got <- !is.null(vc) && "sd_config_ref" %in% names(vc) && is.finite(vc[["sd_config_ref"]])
       state <- if (got) "usable"
-               else if (length(ref) >= mx) paste0("CAPPED at ", mx, " with no usable estimate")
-               else if (length(ref) >= mn) "past the floor, estimate still declined -- building"
-               else "below the floor -- building, no search yet"
-      sprintf("- reference population: %d configuration(s) (floor %d, cap %d); %s",
-              length(ref), mn, mx, state)
+               else if (scored >= want)
+                 "at target but the estimate is still declined -- sd_config falls back to fitted"
+               else "below target -- building, no search yet"
+      sprintf("- reference population: %d of %d configuration(s) usably scored; %s",
+              scored, want, state)
     }),
     # How much is still undecided. 1 means the field is settled at this contender_z; every
     # contender being domain-covered means no further evidence about the leaders is obtainable.

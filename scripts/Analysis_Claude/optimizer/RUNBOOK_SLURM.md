@@ -77,7 +77,7 @@ your life easier editting these in RStudio with Ceres ondemand
     and build filters. This is the resume-or-restart number, and it can
     be far below the total.
   - **iteration 1**: which phase the first evaluation lands in —
-    `seed:PredictionN`, `replicate`, `random_init` or `acquisition`.
+    `seed:PredictionN`, `replicate`, `random_reference` or `acquisition`.
 
   You do **not** restore the store by hand. The leader merges the backup
   into node-local scratch at startup, keyed on config × trial × scheme,
@@ -672,7 +672,7 @@ also move the store or the cache: those stay in `settings.local.R`, shared by ev
 
 **Reference-only, to repair a domain whose `sd_config` has no pin.** When `report.md` says
 `shrunk on the FITTED sd_config (no reference estimate available)`, that domain's reference
-population is short of `reference_min_configs` and selection is ranking on the number the
+population is short of `n_random_reference_configs` and selection is ranking on the number the
 reference machinery exists to distrust — in the worst case a `sd_config` of 0, every
 configuration tied, and a holdout pool that is a random draw from thousands. Add one export:
 
@@ -763,7 +763,7 @@ the number of settings or `barrier_hours` would make it fit — and `submit_refe
 submits nothing. A `--time` you pass yourself still wins, with a warning when it is shorter.
 
 **Budget** ~80 evaluations per setting: ~4 per reference configuration to clear
-`reference_min_configs` = 20 from a standing start.
+`n_random_reference_configs` = 20 from a standing start.
 
 Watching and stopping is the same as any plan — job name `t3multi`,
 `$OPTIMIZER_HOME/logs/multi-<jobid>.out`, `state/STOP_PLAN` to end it gracefully at the next

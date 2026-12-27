@@ -126,9 +126,9 @@ open_store <- function(path, busy_timeout_ms = 60000) {
   # the ratio (R/memory.R). dosage_budget and em_df_method record HIDDEN axes -- neither is a
   # config parameter, so without them rows made under different settings would be averaged
   # together. `source` records WHICH PHASE of choose_config() proposed the configuration, which
-  # is what separates the rows chosen independently of the surrogate (seeds, random_init) from
-  # the rows the surrogate chose -- the only unbiased sample of the configuration universe this
-  # store holds. Rows written before 2026-11-03 have it NA and cannot be classified.
+  # is what separates the rows chosen independently of the surrogate (seeds, random_reference)
+  # from the rows the surrogate chose -- the only unbiased sample of the configuration universe
+  # this store holds. Rows written before 2026-11-03 have it NA and cannot be classified.
   have <- DBI::dbListFields(con, "evals")
   add <- c(detail = "TEXT", study_name = "TEXT", program_name = "TEXT",
            location_name = "TEXT", year = "INTEGER",
@@ -237,8 +237,8 @@ backup_age_minutes <- function(dest) {
 # --- which store a READ-ONLY script should open ----------------------------
 # On a cluster db_path is node-local scratch belonging to the job that wrote it, so a
 # diagnostic run from any other allocation finds nothing there -- the durable copy is
-# db_backup_path. Every read-only script used to hand-roll `if (!file.exists(db_path)) stop()`,
-# which on Ceres reported "no store" while a perfectly good backup sat on /project.
+# db_backup_path. Read-only scripts must come through here rather than testing db_path
+# themselves: on Ceres that reports "no store" while a perfectly good backup sits on /project.
 #
 # Order: an explicit path, then --store=, then the live store IF IT HAS ROWS, then the backup.
 resolve_read_store <- function(explicit = NULL, what = "this script") {
@@ -258,8 +258,8 @@ resolve_read_store <- function(explicit = NULL, what = "this script") {
   flag <- grep("^--store=", commandArgs(trailingOnly = TRUE), value = TRUE)
   if (length(flag)) return(want(sub("^--store=", "", flag[1]), "from --store="))
 
-  # No tryCatch: on a login node cluster_scratch_paths() raises the message that says how to
-  # fix it, and swallowing that is what used to turn a clear diagnosis into "no store at ...".
+  # No tryCatch: on a login node cluster_scratch_paths() raises the message that says how to fix
+  # it, and swallowing it turns a clear diagnosis into "no store at ...".
   s <- optimizer_settings()
 
   # Rows, not existence. open_store() creates a full empty schema at whatever path it is given,
@@ -407,21 +407,21 @@ store_eval <- function(con, cfg, trial_id, scheme, score, n_test, status,
 # starts a new run. Paths, worker ids and other per-worker settings are excluded.
 #
 # WHAT A RUN IS, which is a choice and not a fact. Apply the test "does this change what a
-# stored row MEANS" and the ten keys split in two:
+# stored row MEANS" and the nine keys split in two:
 #
 #   THE TARGET    optimize_scheme, target_domain, focal_trait_db_id, min_trial_acc, simulate.
 #                 Change one and a stored score answers a different question, so old rows are
 #                 not evidence about the new one.
-#   SEARCH POLICY trial_replication, config_replication, replicate_every, contender_z,
-#                 n_random_init. These change the TRAJECTORY, not the interpretation of any
-#                 row. A score measured under one replication schedule is the same score.
+#   SEARCH POLICY trial_replication, config_replication, replicate_every, contender_z.
+#                 These change the TRAJECTORY, not the interpretation of any row. A score
+#                 measured under one replication schedule is the same score.
 #
 # `settings$run_identity` picks which set defines a run:
 #
 #   "target"      the five target keys. Policy can be retuned mid-run without starting a new
 #                 run, so evidence accumulates on one target across changes of method. This is
 #                 the reading for "keep nudging toward a better configuration on this domain".
-#   "experiment"  all ten. Each policy is its own run, which is the reading for "compare search
+#   "experiment"  all nine. Each policy is its own run, which is the reading for "compare search
 #                 policies against each other".
 #
 # run_identity is deliberately NOT in either set: it selects the signature, so putting it in
@@ -429,7 +429,7 @@ store_eval <- function(con, cfg, trial_id, scheme, score, n_test, status,
 .RUN_SIGNATURE_KEYS_TARGET <- c("optimize_scheme", "target_domain", "focal_trait_db_id",
                                 "min_trial_acc", "simulate")
 .RUN_SIGNATURE_KEYS_POLICY <- c("trial_replication", "config_replication",
-                                "replicate_every", "contender_z", "n_random_init")
+                                "replicate_every", "contender_z")
 # The full set, which is what a run was identified by before run_identity existed and what
 # "experiment" still means.
 .RUN_SIGNATURE_KEYS <- c(.RUN_SIGNATURE_KEYS_TARGET, .RUN_SIGNATURE_KEYS_POLICY)

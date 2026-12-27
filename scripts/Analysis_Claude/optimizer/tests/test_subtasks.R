@@ -546,9 +546,7 @@ local({
   tgt <- modifyList(base_s, list(run_identity = "target"))
   exp <- modifyList(base_s, list(run_identity = "experiment"))
   id  <- function(x) run_id_for(x, "0.0.1")
-  for (k in list(contender_z = 2, n_random_init = 99L, trial_replication = 7L,
-                 config_replication = 5L, replicate_every = 9L)) NULL
-  for (nm in c("contender_z", "n_random_init", "trial_replication",
+  for (nm in c("contender_z", "trial_replication",
                "config_replication", "replicate_every")) {
     bump <- setNames(list(if (is.numeric(base_s[[nm]])) base_s[[nm]] + 1 else 2), nm)
     check(identical(id(modifyList(tgt, bump)), id(tgt)),
@@ -1672,11 +1670,11 @@ local({
                    score = tanh(effs[g$i] + teff[g$ti] + rnorm(nrow(g), 0, 0.15)),
                    n_test = 60L, config_json = "{}", source = src)
   }
-  ref <- mk_rows(sprintf("r%02d", 1:20), rnorm(20, 0, 0.20), "random_init")   # spread 0.20
+  ref <- mk_rows(sprintf("r%02d", 1:20), rnorm(20, 0, 0.20), "random_reference")   # spread 0.20
   nar <- mk_rows(sprintf("a%02d", 1:20), rep(0.30, 20), "acquisition")        # no spread at all
   ev  <- dplyr::bind_rows(ref, nar) |> dplyr::mutate(id = dplyr::row_number(),
                                                      ts = sprintf("2026-01-%02d", 1 + id %% 28))
-  st  <- function(...) optimizer_settings(extra = c(list(reference_min_configs = 10L), list(...)))
+  st  <- function(...) optimizer_settings(extra = c(list(n_random_reference_configs = 10L), list(...)))
   w   <- .fisher_weights(ev, 10, 50)
 
   rh <- .reference_hashes(w, st())
@@ -1692,9 +1690,9 @@ local({
                    config_json = "{}", source = NA_character_),
     dplyr::mutate(ev, source = NA_character_)) |>
     dplyr::mutate(id = dplyr::row_number(), ts = sprintf("2026-01-%02d", 1 + id %% 28))
-  rh2 <- .reference_hashes(.fisher_weights(with_seeds, 10, 50), st(n_random_init = 25L))
-  check(!any(sh %in% rh2), "with no `source` column the arrival-order fallback still drops seeds")
-  check(length(rh2) == 25L, "and takes n_random_init of them")
+  rh2 <- .reference_hashes(.fisher_weights(with_seeds, 10, 50), st())
+  check(length(rh2) == 0L,
+        "untagged rows are no reference population at all -- the tag is required")
 
   s_ref <- .reference_sd_config(w, st())
   v_all <- attr(.blup_scores(w), "var_comps")[["sd_config"]]
@@ -1735,13 +1733,13 @@ local({
   gg   <- expand.grid(i = 1:20, ti = seq_len(nt))
   flat <- tibble::tibble(config_hash = sprintf("r%02d", gg$i), trial_id = tr[gg$ti],
                          score = tanh(teff[gg$ti]), n_test = 60L, config_json = "{}",
-                         source = "random_init", id = seq_len(nrow(gg)), ts = "2026-01-01")
+                         source = "random_reference", id = seq_len(nrow(gg)), ts = "2026-01-01")
   fw <- .fisher_weights(flat, 10, 50)
   check(identical(attr(suppressWarnings(.blup_scores(fw)), "var_comps")[["sd_config"]], 0),
         "the constructed reference population really does fit sd_config to the boundary")
   check(is.na(.reference_sd_config(fw, st())),
         "a boundary estimate of 0 yields NA, never a pin that would flatten every BLUP")
-  check(is.na(.reference_sd_config(w, st(reference_min_configs = 500L))),
+  check(is.na(.reference_sd_config(w, st(n_random_reference_configs = 500L))),
         "too few reference configurations also yields NA")
 
   # --- the stability gate --------------------------------------------------
@@ -1752,11 +1750,11 @@ local({
   thin <- tibble::tibble(config_hash = sprintf("z%02d", 1:24),
                          trial_id = tr[1 + (1:24) %% nt],
                          score = tanh(rnorm(24, 0, 0.2)), n_test = 60L, config_json = "{}",
-                         source = "random_init", id = 1:24, ts = "2026-01-01")
+                         source = "random_reference", id = 1:24, ts = "2026-01-01")
   tw <- .fisher_weights(thin, 10, 50)
   set.seed(4)
-  gated   <- .reference_sd_config(tw, st(reference_min_configs = 10L))
-  ungated <- .reference_sd_config(tw, st(reference_min_configs = 10L,
+  gated   <- .reference_sd_config(tw, st(n_random_reference_configs = 10L))
+  ungated <- .reference_sd_config(tw, st(n_random_reference_configs = 10L,
                                          reference_stability_draws = 0L))
   check(is.na(gated),
         "a reference estimate that does not survive resampling is refused")
@@ -1769,12 +1767,12 @@ local({
         "reference_stability_draws = 0 disables the gate rather than erroring")
   # The verdict has to be a function of the EVIDENCE, not of where the RNG happens to be: a
   # re-rolled random decision flips the pinned prior between iterations on unchanged data.
-  set.seed(1); a1 <- .reference_sd_config(tw, st(reference_min_configs = 10L))
-  set.seed(9); a2 <- .reference_sd_config(tw, st(reference_min_configs = 10L))
+  set.seed(1); a1 <- .reference_sd_config(tw, st(n_random_reference_configs = 10L))
+  set.seed(9); a2 <- .reference_sd_config(tw, st(n_random_reference_configs = 10L))
   check(identical(a1, a2),
         "the gate's verdict is seeded from the reference set, so it does not change with the RNG")
   before <- { set.seed(11); runif(1); .Random.seed }
-  set.seed(11); runif(1); invisible(.reference_sd_config(tw, st(reference_min_configs = 10L)))
+  set.seed(11); runif(1); invisible(.reference_sd_config(tw, st(n_random_reference_configs = 10L)))
   check(identical(before, .Random.seed),
         "and it restores the caller's RNG stream, so seeding it steals no draws from the search")
   one <- dplyr::filter(w, trial_id == tr[1])
@@ -1817,7 +1815,7 @@ local({
   gz <- expand.grid(ci = seq_len(K), tj = seq_len(K))
   sq <- tibble::tibble(config_hash = sprintf("q%d", gz$ci), trial_id = sprintf("q_t%d", gz$tj),
                        score = tanh(tt[gz$tj] + vv[((gz$ci + gz$tj) %% K) + 1L]),
-                       n_test = 60L, config_json = "{}", source = "random_init",
+                       n_test = 60L, config_json = "{}", source = "random_reference",
                        id = seq_len(nrow(gz)), ts = "2026-01-01")
   qw <- .fisher_weights(sq, 10, 50)
   q0 <- suppressWarnings(.blup_scores(qw))
@@ -1842,16 +1840,13 @@ local({
   check(qv[["sd_config"]] > 0,
         "the boundary estimate is strictly positive, so `sdf > 0` would NOT have caught it")
 
-  # --- tagged_only: an inference is good enough to ESTIMATE from, not to SPEND on ----
+  # --- the recorded tag is required; nothing is inferred from arrival order ----
   untagged <- dplyr::mutate(ev, source = NA_character_)
   uw <- .fisher_weights(untagged, 10, 50)
-  check(length(.reference_hashes(uw, st())) > 0L,
-        "with no `source` the arrival-order fallback still yields a reference population")
-  check(length(.reference_hashes(uw, st(), tagged_only = TRUE)) == 0L,
-        "but tagged_only refuses to infer it, so no evaluation is spent on a guess")
-  check(setequal(.reference_hashes(w, st(), tagged_only = TRUE),
-                 .reference_hashes(w, st())),
-        "and on tagged rows the two agree, since the tag is then available")
+  check(length(.reference_hashes(uw, st())) == 0L,
+        "untagged rows yield no reference population, however they arrived")
+  check(length(.reference_hashes(w, st())) > 0L,
+        "and tagged rows do -- the tag is the whole of the test")
 })
 
 # Oracle: when the design cannot support the fit, the REASON is recorded rather than nothing.
@@ -2259,7 +2254,7 @@ cset <- function(w = 1, cr = 2, tr = 1) modifyList(optimizer_settings(),
   list(simulate = TRUE, optimize_scheme = "CV00", config_replication = cr,
        # The Phase 1c gate is OFF here: this block is the oracle for a LATER phase, and
        # these fixtures hold no randomly-drawn configurations for the gate to count.
-       reference_max_configs = 0L,
+       n_random_reference_configs = 0L,
        trial_replication = tr, worker_id = as.character(w)))
 put <- function(cfg, trial, scheme = "CV00", score = 0.3)
   store_eval(con7, cfg, trial, scheme, score, 40L, "ok", build = OPTIMIZER_BUILD)
@@ -2404,7 +2399,8 @@ local({
 local({
   source(here::here("run_optimizer.R"))
   base <- function(stop_file) modifyList(optimizer_settings(), list(
-    simulate = TRUE, optimize_scheme = "CV0", max_iters = 3, n_random_init = 5, ntree = 20,
+    simulate = TRUE, optimize_scheme = "CV0", max_iters = 3, ntree = 20,
+    n_random_reference_configs = 0L,   # Phase 1c off: this is the stop-file oracle
     db_path = tempfile(fileext = ".sqlite"), stop_file = stop_file,
     report_path = tempfile(fileext = ".md"), log_dir = tempdir(), cache_dir = tempdir(),
     db_backup_path = NULL, cache_backup_dir = NULL, cache_ready_file = NULL,
@@ -2447,11 +2443,11 @@ local({
 local({
   source(here::here("run_optimizer.R"))
   st <- modifyList(optimizer_settings(), list(
-    simulate = TRUE, optimize_scheme = "CV0", max_iters = 40, n_random_init = 10, ntree = 40,
+    simulate = TRUE, optimize_scheme = "CV0", max_iters = 40, ntree = 40,
     # Phase 1c OFF: this is the oracle for the config_replication ramp, and the gate DEFERS
     # that floor for its duration -- 40 iterations would all be spent in the preamble, with
     # the seeds still at one evaluation each.
-    reference_max_configs = 0L,
+    n_random_reference_configs = 0L,
     db_path = tempfile(fileext = ".sqlite"), stop_file = tempfile(),
     report_path = tempfile(fileext = ".md"), log_dir = tempdir(), cache_dir = tempdir(),
     db_backup_path = NULL, cache_backup_dir = NULL, cache_ready_file = NULL,
@@ -2471,10 +2467,10 @@ local({
   unlink(st$db_path)
 })
 
-cat("the reference population keeps growing: a persistent rate, and replication for it\n")
-# Oracle for Phase 3b and the reference-replication tier. n_random_init is a one-time gate on a
-# cumulative count, so without these two the reference population is frozen at whatever the
-# first n_random_init configurations could support, and its sd_config estimate never improves.
+cat("replication behind the reference population: the rationed tier, never the floor\n")
+# Oracle for the reference-replication tier. Reaching n_random_reference_configs without
+# replication behind each draw buys nothing: .reference_sd_config() fits a variance component,
+# and configurations with one row each return a boundary 0 and are declined.
 local({
   st <- function(...) optimizer_settings(extra = c(list(simulate = TRUE), list(...)))
   mk_ev <- function(n, src = "acquisition")
@@ -2483,28 +2479,13 @@ local({
                    scheme = "CV00", source = src, id = seq_len(n),
                    ts = sprintf("2026-01-%02d", 1 + seq_len(n) %% 28))
 
-  # The cadence: 1 step in `reference_every`, keyed on the row count plus the worker index
-  # exactly as replicate_every is, so one worker alternates over time rather than clustering.
-  fires <- function(every, worker, rows)
-    vapply(rows, function(n) (n + worker) %% every == 0L, logical(1))
-  f <- fires(20L, 1L, 1:200)
-  check(sum(f) == 10L, "reference_every = 20 fires on a tenth of 200 steps... at one worker")
-  check(all(diff(which(f)) == 20L), "and the firings are evenly spaced, not clustered")
-  check(sum(fires(20L, 2L, 1:200)) == 10L && !identical(fires(20L, 2L, 1:200), f),
-        "a second worker fires as often but on different steps -- no lockstep")
-
-  # Oracle: it is OFF at 0 and 1, which is what lets the frozen behaviour be restored.
-  check(identical(.contender_spec(list())$rule, "racing"))   # settings plumbing is live
-  for (off in c(0L, 1L))
-    check(!(off >= 2L), sprintf("reference_every = %d disables the persistent draw", off))
-
   # Oracle: reference configurations earn extra evaluations through the RATIONED tier, never
   # the unrationed floor -- a reference floor in `base` would preempt everything else.
-  ev <- mk_ev(6, src = "random_init") |>
-    dplyr::bind_rows(mk_ev(6, src = "random_init") |>
+  ev <- mk_ev(6, src = "random_reference") |>
+    dplyr::bind_rows(mk_ev(6, src = "random_reference") |>
                        dplyr::mutate(id = id + 100L))    # 2 evaluations each
-  s_on  <- st(config_replication = 2L, reference_replication = 4L, reference_every = 0L)
-  s_off <- st(config_replication = 2L, reference_replication = 0L, reference_every = 0L)
+  s_on  <- st(config_replication = 2L, reference_replication = 4L)
+  s_off <- st(config_replication = 2L, reference_replication = 0L)
   agg_n <- local({ a <- aggregate_scores(ev, s_on); a$se <- NA_real_; a })  # no contenders
   bl_on  <- .replication_backlog(ev, agg_n, s_on)
   bl_off <- .replication_backlog(ev, agg_n, s_off)
@@ -2756,7 +2737,8 @@ local({
 local({
   sset <- function(m) modifyList(optimizer_settings(),
     list(simulate = TRUE, optimize_scheme = "CV00", surrogate_method = m,
-         n_random_init = 8, trial_replication = 1, config_replication = 1))
+         n_random_reference_configs = 0L,   # Phase 1c off: this is the fallthrough oracle
+         trial_replication = 1, config_replication = 1))
   dbm <- tempfile(fileext = ".sqlite"); cm <- open_store(dbm)
   for (i in 1:14) store_eval(cm, sample_config(), "one_trial", "CV00", 0.2 + i / 100,
                              40L, "ok", build = OPTIMIZER_BUILD)
@@ -2799,7 +2781,7 @@ local({
 local({
   sset <- function(m) modifyList(optimizer_settings(),
     list(simulate = TRUE, optimize_scheme = "CV00", surrogate_method = m,
-         n_random_init = 6, surrogate_min_obs = 6, reference_max_configs = 0L,
+         surrogate_min_obs = 6, n_random_reference_configs = 0L,
          trial_replication = 1, config_replication = 1))
   dbm <- tempfile(fileext = ".sqlite"); cm <- open_store(dbm)
   set.seed(404)
@@ -2824,16 +2806,16 @@ local({
 # ===========================================================================
 cat("evals.source: which phase proposed a configuration\n")
 # Oracle: `source` is what separates rows chosen INDEPENDENTLY of the surrogate (seeds,
-# random_init) from rows the surrogate chose. Without it the only unbiased sample of the
+# random_reference) from rows the surrogate chose. Without it the only unbiased sample of the
 # configuration universe in the store cannot be identified -- LESSONS #38.
 local({
   p <- tempfile(fileext = ".sqlite"); con <- open_store(p)
   check("source" %in% DBI::dbListFields(con, "evals"), "evals carries a source column")
   store_eval(con, sample_config(), "t1", "CV00", 0.3, 40L, "ok",
-             build = OPTIMIZER_BUILD, source = "random_init")
+             build = OPTIMIZER_BUILD, source = "random_reference")
   store_eval(con, sample_config(), "t1", "CV00", 0.4, 40L, "ok", build = OPTIMIZER_BUILD)
   e <- read_evals(con)
-  check(identical(sort(e$source[!is.na(e$source)]), "random_init"),
+  check(identical(sort(e$source[!is.na(e$source)]), "random_reference"),
         "store_eval round-trips the source it was given")
   check(sum(is.na(e$source)) == 1L,
         "source is NA when not supplied, as every pre-2026-11-03 archive row is")
@@ -2858,23 +2840,22 @@ local({
 })
 
 # ===========================================================================
-cat("surrogate_min_obs: the fit threshold, uncoupled from n_random_init\n")
-# Oracle: how long to explore at random and how many rows a regression needs are different
-# questions. They shared settings$n_random_init until 2026-11-03, so one could not be raised
-# without raising the other.
+cat("surrogate_min_obs: the fit threshold, a statistical floor and not a config budget\n")
+# Oracle: how many randomly-drawn configurations the reference population needs and how many
+# rows a regression needs are different questions, and the two settings are independent.
 local({
   check(.surrogate_min_obs(list()) == 25L, "surrogate_min_obs defaults to 25 when unset")
   check(.surrogate_min_obs(list(surrogate_min_obs = 80)) == 80L,
         "surrogate_min_obs is read from settings")
   check(.surrogate_min_obs(list(surrogate_min_obs = 0)) == 25L,
         "a non-positive surrogate_min_obs falls back to the default rather than fitting on nothing")
-  check(.surrogate_min_obs(list(surrogate_min_obs = NA, n_random_init = 400)) == 25L,
-        "surrogate_min_obs does NOT fall back to n_random_init")
+  check(.surrogate_min_obs(list(surrogate_min_obs = NA, n_random_reference_configs = 400)) == 25L,
+        "surrogate_min_obs has its own default and borrows no other setting's value")
   # And it is the setting that actually gates the fit: identical stores, one threshold above
   # the row count and one below.
   sset <- function(mo) modifyList(optimizer_settings(),
     list(simulate = TRUE, optimize_scheme = "CV00", surrogate_method = "pooled",
-         n_random_init = 6, surrogate_min_obs = mo, reference_max_configs = 0L,
+         surrogate_min_obs = mo, n_random_reference_configs = 0L,
          trial_replication = 1, config_replication = 1))
   dbm <- tempfile(fileext = ".sqlite"); cm <- open_store(dbm)
   set.seed(77)

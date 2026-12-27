@@ -175,12 +175,11 @@ domains in one job". A single run under one of those settings files needs no pla
     (`docs/SEARCH_ALGORITHM.md` §11). There are four reasons for it: too few reference
     configurations, a design the fit cannot support, a boundary estimate of 0, and an estimate
     that did not survive resampling.
-  - `src=random_reference` in the iteration log -- the persistent exploration rate (one step in
-    `reference_every`), which keeps the reference population growing after `n_random_init` is
-    spent. If you never see it, check `reference_every`. **Expect to see it rarely**: the rate
-    applies to the steps that reach Phase 3b, and the unrationed `config_replication` floor
-    returns before it, so on the 0.9.0 rows it was 1 step in 84 rather than 1 in 20 and four of
-    six domains never reached `reference_min_configs`. To fix that domain, run it in
+  - `src=random_reference` in the iteration log -- the **Phase 1c gate** drawing a fresh
+    randomly-chosen configuration. Expect a run of these at the start of a run on a domain with
+    no reference population of its own, interleaved with `replicate` as each draw is topped up,
+    and none at all afterwards: the gate stops at `n_random_reference_configs` and never fires
+    again. To build or top up that population on its own, without searching, run the domain in
     reference-only mode:
 
     ``` bash
@@ -190,18 +189,22 @@ domains in one job". A single run under one of those settings files needs no pla
 
     Every step after the seeds then draws a fresh configuration or tops one up to
     `max(config_replication, reference_replication)`; budget ~4 evaluations per reference
-    configuration, so ~80 to clear a `reference_min_configs` of 20. The rows join the SAME run
-    (it is policy, not a run-defining key), so the next ordinary run reads them.
+    configuration, so ~80 to clear an `n_random_reference_configs` of 20. The rows join the SAME
+    run (it is policy, not a run-defining key), so the next ordinary run reads them.
     `docs/SEARCH_ALGORITHM.md` §11.
-  - `- reference population: N configuration(s) (floor 20, cap 60); building` in `report.md` --
-    the run is in the **Phase 1c gate**, drawing at random and not yet searching. This is the one
-    state where an empty acquisition log is correct rather than a stall. A new run on a domain
-    with no randomly-drawn configurations of its own starts here and spends ~80 evaluations
-    (two to three hours on 22 workers) before any search, and the `config_replication` floor --
-    the seeds' second evaluation included -- waits for it. `usable` means the gate is behind you;
-    `CAPPED` means it gave up at `reference_max_configs` and is searching on the fitted
-    `sd_config` anyway, which for a genuinely flat domain is the right answer.
-    `reference_max_configs = 0` disables the gate.
+  - `- reference population: N of 20 configuration(s) usably scored; building` in `report.md` --
+    the run is in the gate, drawing at random and not yet searching. This is the one state where
+    an empty acquisition log is correct rather than a stall. A new run on a domain with no
+    randomly-drawn configurations of its own starts here and spends ~80 evaluations before any
+    search, and the `config_replication` floor -- the seeds' second evaluation included -- waits
+    for it. `usable` means the gate is behind you and the pin is in use. `at target but the
+    estimate is still declined` means the population is built and `sd_config` is being taken from
+    the fit anyway, which for a genuinely flat domain is the right answer.
+    `n_random_reference_configs = 0` disables the gate.
+
+    The count is of randomly-drawn configurations with a **usable score**, not of draws: an
+    infeasible evaluation contributes nothing to the variance fit the population exists to
+    support.
   - `replication backlog: A base, B contender` -- the `base` floor preempts the contender
     tier, so if A is rarely 0 no configuration is being pinned down.
 

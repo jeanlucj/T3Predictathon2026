@@ -127,8 +127,9 @@ if (is.null(pick)) {
   cat(switch(sub(":.*$", "", pick$source),
     seed        = "  -> the five submissions are not all evaluated here yet; it will baseline them first\n",
     replicate   = "  -> a config is short of config_replication evaluations; it gets another trial\n",
-    random_init = sprintf("  -> still exploring: fewer than n_random_init (%d) scored configs in slice\n",
-                          s$n_random_init),
+    random_reference = sprintf(
+      "  -> building the reference population: fewer than n_random_reference_configs (%d) randomly\n     drawn configs are usably scored in this slice, so the search has not started\n",
+      s$n_random_reference_configs),
     "  -> the surrogate is driving; the search resumes where it left off\n"))
 }
 

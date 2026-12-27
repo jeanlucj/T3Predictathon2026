@@ -148,12 +148,11 @@ t3_login <- function(conn, settings = NULL) {
 # Open a connection and log in, RETRYING -- this is the one call whose failure costs the whole
 # job, so it gets the longest budget rather than none.
 #
-# It used to be a bare call while every other BrAPI request went through .brapi_try(). A
-# 10-second connect timeout during a relaunch therefore killed all 22 workers outright, and
-# because run_workers.sh staggers starts by only 20 s they all fell inside the same outage.
-# brapi_connect_tries is separate from brapi_tries because the trade-off differs: a worker at
-# startup has nothing to lose by waiting minutes, while a call inside the loop is holding a
-# claim and should give up sooner.
+# DO NOT make this a bare call outside .brapi_try(): run_workers.sh staggers starts by 20 s, so
+# one short T3 outage during a relaunch falls inside every worker's startup window and takes the
+# whole fleet down at once. brapi_connect_tries is separate from brapi_tries because the
+# trade-off differs: a worker at startup has nothing to lose by waiting minutes, while a call
+# inside the loop is holding a claim and should give up sooner.
 #
 # Credential errors still fail fast -- .brapi_try() stops on their classes rather than retrying.
 t3_connect <- function(settings, tries = NULL) {

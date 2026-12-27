@@ -61,7 +61,7 @@ fails=0
 
 # ---- --init: a starter plan ------------------------------------------------
 # The four settings whose randomly-drawn population was short on 2026-12-16 (3, 5, 7 and 12
-# configurations against a reference_min_configs of 20). 24Crk is deliberately absent: it held
+# configurations against a n_random_reference_configs of 20). 24Crk is deliberately absent: it held
 # 48 and 100 and already yields an estimate.
 if [ "$mode" = init ]; then
   if [ -e "$plan" ]; then
@@ -74,7 +74,7 @@ if [ "$mode" = init ]; then
 # random configuration or tops one up, so each window buys a randomly-drawn population and no
 # search. `holdouts` is required by tools/plan_multiple.R and unused here (MULTI_SKIP_HOLDOUT=1).
 #
-# days_per_setting: ~4 evaluations per configuration, so clearing reference_min_configs = 20
+# days_per_setting: ~4 evaluations per configuration, so clearing n_random_reference_configs = 20
 # from a standing start is ~80 evaluations, under an hour on 22 workers. 0.25 d is generous on
 # purpose -- a larger population also gives the stability check headroom, and that check is what
 # refused two of these settings. Do not go below 0.1 d: MULTI_MIN_OPT_HOURS defaults to 2, and

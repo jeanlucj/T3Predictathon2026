@@ -35,7 +35,6 @@ settings <- modifyList(optimizer_settings(), list(
   db_path     = tempfile(fileext = ".sqlite"),
   stop_file   = tempfile(),               # never created -> no early stop
   report_path = tempfile(fileext = ".md"),
-  n_random_init = 25,
   max_iters   = 320,
   checkpoint_every = 50
 ))

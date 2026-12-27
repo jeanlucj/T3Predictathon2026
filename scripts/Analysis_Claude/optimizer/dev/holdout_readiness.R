@@ -8,7 +8,9 @@
 #
 #   1. READINESS, per (domain x scheme) slice -- how large the reference population is, whether
 #      .reference_sd_config() yields a usable estimate, and how many configurations the two
-#      selection rules would therefore put in the grid. `pool_mean` is the `--select=mean` pool
+#      selection rules would therefore put in the grid. `ref_pop` counts tagged random draws and `ref_scored` those of them with a usable
+#      score, which is what the Phase 1c gate and .reference_sd_config() both count.
+#      `pool_mean` is the `--select=mean` pool
 #      and `pool_ucb` the `--select=ucb` one. WATCH pool_mean: with a usable reference estimate
 #      the BLUPs are no longer exactly tied, so the tied set collapses to ONE configuration and
 #      --max-equal stops binding. n_opt = 1 against 5 fixed seeds floors the SE of the group
@@ -110,9 +112,11 @@ ready <- map_dfr(seq_len(nrow(runs)), function(i) {
   tibble(run = rr$run_id, started = substr(rr$started_ts, 1, 10), build = rr$build,
          scheme = rr$scheme, n_dom = length(uni), rows = nrow(sl),
          configs = dplyr::n_distinct(sl$config_hash), trials = dplyr::n_distinct(sl$trial_id),
-         ref_tagged = length(tryCatch(.reference_hashes(fw, s, tagged_only = TRUE),
-                                      error = function(e) character())),
          ref_pop = length(tryCatch(.reference_hashes(fw, s), error = function(e) character())),
+         ref_scored = local({
+           r <- tryCatch(.reference_hashes(fw, s), error = function(e) character())
+           dplyr::n_distinct(fw$config_hash[fw$.usable & fw$config_hash %in% r])
+         }),
          sd_ref = tryCatch(.reference_sd_config(fw, s), error = function(e) NA_real_),
          sd_config_fit = if (!is.null(vc) && "sd_config" %in% names(vc)) vc[["sd_config"]] else NA_real_,
          sd_trial = if (!is.null(vc) && "sd_trial" %in% names(vc)) vc[["sd_trial"]] else NA_real_,
@@ -120,7 +124,7 @@ ready <- map_dfr(seq_len(nrow(runs)), function(i) {
          best_mean = max(okc$mean_score),
          seed_best = suppressWarnings(max(okc$mean_score[okc$config_hash %in% seed_h])))
 })
-print(ready |> select(run, started, scheme, n_dom, rows, configs, ref_tagged, ref_pop,
+print(ready |> select(run, started, scheme, n_dom, rows, configs, ref_pop, ref_scored,
                       sd_ref, sd_config_fit), n = 50, width = 220)
 cat("\n")
 print(ready |> select(run, scheme, pool_mean, pool_ucb, best_mean, seed_best), n = 50, width = 220)

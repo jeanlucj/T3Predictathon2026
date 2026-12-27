@@ -154,9 +154,9 @@ filter_evals_to_build <- function(evals, build, changes = BUILD_CHANGES) {
 # already domain/scheme-filtered slice), with the parsed config attached. Failed
 # evaluations (NA score) count toward n but not the mean; a config that only ever
 # failed gets mean_score = NA.
-# Minimum rows for a surrogate fit. Deliberately NOT settings$n_random_init: that is a
-# search-policy budget ("explore at random until this many configs are scored"), this is a
-# statistical floor on a regression fit, and tying them meant raising one raised the other.
+# Minimum rows for a surrogate fit -- a statistical floor on a regression fit, not a budget in
+# configurations. Deliberately independent of n_random_reference_configs; tying the two meant
+# raising one raised the other. docs/LESSONS.md #39.
 .surrogate_min_obs <- function(settings) {
   x <- suppressWarnings(as.integer(settings$surrogate_min_obs %||% NA_integer_))
   if (!length(x) || is.na(x) || x < 1L) 25L else x
@@ -290,87 +290,58 @@ aggregate_scores <- function(evals, settings = NULL, min_test = NULL, weight_cap
 #
 # So estimate it instead from configurations drawn WITHOUT reference to the surrogate.
 # `evals.source` records which phase of choose_config() proposed each configuration, which makes
-# those rows nameable: the Phase 3 random draws, the Phase 3b persistent draws and the Phase 5
-# random fallback. Seeds are excluded -- five hand-picked submissions are not a sample of the
+# those rows nameable: the Phase 1b/1c random draws and the Phase 3 random fallback.
+# Seeds are excluded -- five hand-picked submissions are not a sample of the
 # space, and their spread would inflate the estimate. `replicate` rows are excluded as a SOURCE
 # but not as EVIDENCE: a reference configuration keeps every row it ever earned, replication
 # rows included.
 #
-# "random_init" and "random_reference" mean the same thing statistically and are kept apart only
-# so the log shows which phase spent the step: the first is the one-time n_random_init budget,
-# the second the persistent reference_every rate that keeps the population growing.
-.REFERENCE_SOURCES <- c("random_init", "random_reference", "random_fallback")
+# `random_fallback` is here because a configuration the surrogate could not be fitted for was
+# drawn at random like any other: it is a reference draw whatever phase spent it.
+.REFERENCE_SOURCES <- c("random_reference", "random_fallback")
 
 # Hashes of the reference population, read from the FIRST evaluation of each configuration --
 # later rows for the same configuration arrive through the replication phase and would otherwise
 # be read as search-chosen.
 #
-# `tagged_only` decides what happens on rows written before `source` was stored. The two callers
-# want different answers, and the difference is between a retrospective estimate and a forward
-# spend:
-#   FALSE  .reference_sd_config(): infer the population from arrival order. The alternative is
-#          no estimate at all on every row written before 2026-11-03, and the inference is exact
-#          for a store written by one run (Phase 3 completes before Phase 4 begins).
-#   TRUE   .replication_backlog(): require a recorded tag. Spending an evaluation is an action,
-#          and it should rest on a fact rather than an inference -- and the inference fails in
-#          the direction that matters here, because on a small or untagged store "the first
-#          n_random_init configurations" is most of the store, which would route nearly
-#          everything into the reference-replication tier.
-.reference_hashes <- function(evals, settings = NULL, tagged_only = FALSE) {
+# A recorded `source` tag is required. Rows written before tagging began on 2026-11-03 carry
+# none and are not reference draws for any purpose; the arrival-order inference that used to
+# stand in for them is gone, because on a store holding several overlapping runs it named
+# whichever configurations arrived first, surrogate-chosen ones included. docs/LESSONS.md #38.
+.reference_hashes <- function(evals, settings = NULL) {
   if (!nrow(evals)) return(character())
-  st <- settings %||% list()
-  e  <- evals[order(as.character(evals$ts %||% rep("", nrow(evals))),
-                    suppressWarnings(as.numeric(evals$id %||% rep(NA, nrow(evals))))), ,
-              drop = FALSE]
+  e <- evals[order(as.character(evals$ts %||% rep("", nrow(evals))),
+                   suppressWarnings(as.numeric(evals$id %||% rep(NA, nrow(evals))))), ,
+             drop = FALSE]
   first <- e[!duplicated(e$config_hash), , drop = FALSE]
   src   <- as.character(first$source %||% rep(NA_character_, nrow(first)))
-  keep  <- !is.na(src) & src %in% .REFERENCE_SOURCES
-  if (any(keep) || isTRUE(tagged_only)) return(first$config_hash[keep])
-  # `source` has only been STORED since 2026-11-03 (docs/LESSONS.md #38) although it was logged
-  # from the first build, so for older rows the phase has to be inferred from arrival order:
-  # Phase 3 runs to completion before Phase 4 starts, so the first n_random_init non-seed
-  # configurations of a run ARE the random draws. Exact for a store written by one run; a store
-  # holding several runs over one domain gets the earliest run's draws, which is a sample of the
-  # same space.
-  n <- suppressWarnings(as.integer(st$n_random_init %||% 25L))
-  if (!length(n) || is.na(n) || n < 1L) n <- 25L
-  seeds <- tryCatch(vapply(seed_configs(st$optimize_scheme %||% "CV0"),
-                           config_hash, character(1)), error = function(e) character())
-  utils::head(setdiff(first$config_hash, seeds), n)
+  first$config_hash[!is.na(src) & src %in% .REFERENCE_SOURCES]
 }
 
 # sd_config estimated on the reference population alone. NA whenever that cannot be done, and
 # the caller then keeps the whole-population estimate. Four ways it declines:
 #
-#   too few reference configurations         settings$reference_min_configs
+#   too few reference configurations         settings$n_random_reference_configs
 #   a design the fit cannot support          .blup_skip_reason(), e.g. one trial
 #   a boundary estimate of 0                 carries no information, and pinning it would shrink
 #                                            every BLUP exactly onto the grand mean -- strictly
 #                                            worse than the fitted value it replaced
-#   AN ESTIMATE THE POPULATION CANNOT        see below
-#   SUPPORT
+#   an estimate the population cannot        the stability gate below
+#   support
 #
-# The last one is not optional. This number becomes a FIXED prior, with no allowance anywhere
-# for its own uncertainty, and it is fitted on as few as 20-odd configurations with one or two
-# rows each -- so it can be large, confident and meaningless. Measured on the real runs by
-# refitting on two thirds of the reference configurations: three runs are stable (`9a2664962c01`
-# 0.0246, IQR 0.0216-0.0278; `f92e28ec6415` 0.0251, IQR 0.0240-0.0308; `34e15bd03838` 0.0560,
-# IQR 0.0517-0.0630, none collapsing) while `e7517df121d5` returns 0.0517 from 37 usable rows
-# over 24 configurations -- 1.5 rows each -- with an IQR of 0.0000-0.0924 and a collapse to the
-# boundary in 9 of 25 subsamples. Pinning that resolved its field to 2 configurations out of
-# 300, which the data cannot possibly support.
-#
-# So the estimate has to survive resampling. A row-count floor would not do: `80cfbd7c27e9` has
-# 6.8 usable rows per reference configuration and is still borderline, because its 25
-# configurations are spread over 24 trials and few of them share one. Resampling measures the
-# thing that actually matters -- whether the answer depends on which configurations happened to
-# be drawn -- rather than a proxy for it.
+# The last one is not optional: this number becomes a FIXED prior with no allowance anywhere for
+# its own uncertainty, fitted on a few dozen configurations with one or two rows each, so it can
+# be large, confident and meaningless. A row-count floor will not substitute for the gate -- a
+# population can have 6.8 usable rows per configuration and still be borderline, because its
+# configurations are spread over many trials and few of them share one. Resampling measures
+# whether the answer depends on which configurations happened to be drawn; a row count is only a
+# proxy for that. docs/LESSONS.md #44.
 #
 # Expects `evals` already carrying .usable/.z/.w from .fisher_weights(), as aggregate_scores()
 # has them.
 .reference_sd_config <- function(evals, settings) {
   st <- settings %||% list()
-  m  <- suppressWarnings(as.integer(st$reference_min_configs %||% 20L))
+  m  <- suppressWarnings(as.integer(st$n_random_reference_configs %||% 20L))
   if (!length(m) || is.na(m) || m < 2L) m <- 20L
   ref <- .reference_hashes(evals, st)
   if (length(ref) < m) return(NA_real_)
@@ -391,16 +362,14 @@ aggregate_scores <- function(evals, settings = NULL, min_test = NULL, weight_cap
   # when more than MAX_ZERO of the draws collapse to the boundary, which says the non-zero
   # estimate was an artefact of which configurations were in it. 0 draws disables the gate.
   #
-  # Thresholds are statistical judgements rather than tuning knobs, so they live here. Measured
-  # collapse rates on the seven real runs are 0-24%, so a quarter refuses only a reference
-  # population that is genuinely too thin -- it is a guard, not a discriminator between those
-  # runs (SEARCH_ALGORITHM.md section 11). The cost is a handful of extra fits on a few dozen
-  # rows each, against an evaluation that takes tens of minutes.
+  # Thresholds are statistical judgements rather than tuning knobs, so they live here. A quarter
+  # refuses only a reference population that is genuinely too thin: it is a guard, not a
+  # discriminator between healthy runs (SEARCH_ALGORITHM.md section 11, docs/LESSONS.md #44).
   #
   # Two properties the gate needs and does not get for free:
   #   * K_FLOOR, not `m`. The subsample has to be able to drop enough configurations to probe
-  #     anything. With 24 reference configurations and m = 20 it could drop 4, and the collapse
-  #     rate it measured was not the one the decision was calibrated on.
+  #     anything; sized off `m` alone it can only drop a handful and measures a collapse rate
+  #     the decision was never calibrated on.
   #   * A seed from the reference set itself, so the verdict is a function of the EVIDENCE. A
   #     re-rolled random decision flips the prior between iterations on unchanged data, which is
   #     the thrashing section 7 exists to stop.
@@ -506,11 +475,12 @@ aggregate_scores <- function(evals, settings = NULL, min_test = NULL, weight_cap
   #
   # governs both quantities: c_i scales by R_i and se_i by sqrt(R_i).
   #
-  # ROUTE A (sd_config fitted > 0): rescale lme4's OWN output by R_i. This matters -- it is why
-  # the switch is no longer confounded. The analytic one-way form ignores the uncertainty in the
-  # trial effects and runs a few percent low against lme4's postVar, so computing it from
-  # scratch changed the ESTIMATOR as well as the prior and the two could not be compared.
-  # Rescaling inherits everything lme4 did and is exactly the identity at pin == fit.
+  # ROUTE A (sd_config fitted > 0): rescale lme4's OWN output by R_i, rather than recomputing the
+  # effects from scratch. DO NOT substitute the one-way analytic form here: it ignores the
+  # uncertainty in the trial effects and runs a few percent low against lme4's postVar, so it
+  # would change the ESTIMATOR as well as the prior and make the two sd_config_source settings
+  # incomparable. Rescaling inherits everything lme4 did and is exactly the identity at
+  # pin == fit. docs/LESSONS.md #44.
   #
   # ROUTE B (the fitted sd_config is at or near the boundary): there is nothing to rescale.
   # Every c_i is 0 or a rounding artefact of 0, so rescaling multiplies no signal by a huge
@@ -557,10 +527,10 @@ aggregate_scores <- function(evals, settings = NULL, min_test = NULL, weight_cap
 }
 
 # Top-k configurations by mean score (only those with at least one success). A ranking of POINT
-# estimates, asserting nothing about one configuration being better than another. It is no longer
-# the parent pool -- get_parents() is (LESSONS #42) -- and is kept as the mean-ranked top-k that
-# the churn and turnover measures are defined on (SEARCH_ALGORITHM.md section 9) and that the dev
-# scripts compare the in-play set against. get_parents() reproduces this ordering inline for its
+# estimates, asserting nothing about one configuration being better than another. NOT the parent
+# pool -- get_parents() is (LESSONS #42). This is the mean-ranked top-k that the churn and
+# turnover measures are defined on (SEARCH_ALGORITHM.md section 9) and that the dev scripts
+# compare the in-play set against. get_parents() reproduces this ordering inline for its
 # floor rather than calling in, because it needs hashes and this returns parsed configurations.
 get_elites <- function(agg, k = 8) {
   agg |>
@@ -572,10 +542,9 @@ get_elites <- function(agg, k = 8) {
 }
 
 # Parents for candidate generation: the configurations still in play -- the SAME set that earns
-# contender replication. One definition of "potentially good" now drives both decisions, where
-# parenthood used to be the top n_elites by point estimate and replication the in-play set, so a
-# configuration could be judged good enough to deepen and not good enough to breed from, or the
-# reverse, with no reason for the asymmetry.
+# contender replication, so one definition of "potentially good" drives both decisions. Keep them
+# the same set: two definitions let a configuration be good enough to deepen and not good enough
+# to breed from, with no reason for the asymmetry (LESSONS #42).
 #
 # Capped at settings$n_parents and floored at settings$n_elites:
 #   CAP    the in-play set is EVERYTHING when the estimator cannot separate configurations
@@ -676,7 +645,7 @@ incumbent_config <- function(agg, min_reps = 2) {
   cand <- .contenders(agg, sp$z, k = 8L, delta = sp$delta, rule = sp$rule)
   rr   <- suppressWarnings(as.integer(settings$reference_replication %||% 0L))
   if (!length(rr) || is.na(rr)) rr <- 0L
-  ref  <- if (rr > cr) .reference_hashes(evals, settings, tagged_only = TRUE) else character()
+  ref  <- if (rr > cr) .reference_hashes(evals, settings) else character()
   per <- evals |>
     dplyr::group_by(config_hash) |>
     dplyr::summarise(n_eval = dplyr::n(), n_trial = dplyr::n_distinct(trial_id), .groups = "drop")
@@ -870,19 +839,18 @@ choose_trial <- function(con, settings, conn = NULL, cfg_hash = NULL, universe =
 # .replication_backlog(). `replicate = FALSE` skips the replication phase, for a caller whose
 # replication pick turned out to have no trial left.
 # One step of building the randomly-drawn ("reference") population for THIS slice: a fresh
-# random configuration, or a top-up of one already drawn. NULL means the population is adequate
-# and the caller should get on with the search.
+# random configuration, or a top-up of one already drawn. NULL means the population has reached
+# settings$n_random_reference_configs and the caller should get on with the search.
 #
-# WHY A GATE ON THIS AND NOT ON `n_random_init`. That gate counts SCORED configurations in the
-# slice, and a slice arrives pre-populated: universes overlap, filter_evals_to_universe() keeps
-# any evaluation whose TRIAL is in the list whoever produced it, and on the six 0.9.0 runs 73-100%
-# of each slice's configurations were first evaluated before that run started (one was 100%). So
-# n_scored is past n_random_init on step one, Phase 3 never fires -- `random_init` has zero rows
-# anywhere in the store -- and the randomly-drawn population stays at the 3 to 12 configurations
-# the persistent rate managed, against a reference_min_configs of 20. An inherited,
-# surrogate-chosen population satisfied a gate meant to be satisfied by random draws.
+# WHY THE COUNT IS OF TAGGED, USABLY-SCORED CONFIGURATIONS. A slice arrives pre-populated --
+# universes overlap and filter_evals_to_universe() keeps any evaluation whose TRIAL is in the
+# list whoever produced it -- so counting scored configurations of any origin lets an inherited,
+# surrogate-chosen population satisfy a gate meant to be satisfied by random draws; that is the
+# defect this replaced (docs/LESSONS.md #46). And .reference_sd_config() needs that many
+# configurations with a USABLE score, so counting draws would stop the gate short of what the
+# estimate needs.
 #
-# WHY TOP UP BEFORE DRAWING MORE. .reference_sd_config() fits a variance component. Twenty
+# WHY TOP UP BEFORE DRAWING MORE. .reference_sd_config() fits a variance component, and
 # configurations with one row each return a boundary 0 and are declined, so reaching the count
 # without replication behind it buys nothing. Each configuration is carried to
 # max(config_replication, reference_replication) evaluations before the next is drawn.
@@ -896,35 +864,18 @@ choose_trial <- function(con, settings, conn = NULL, cfg_hash = NULL, universe =
   cr <- int(settings$config_replication, 1L)
   rr <- int(settings$reference_replication, 0L)
   floor_n <- max(1L, cr, rr)
-  ref <- if (nrow(evals)) .reference_hashes(evals, settings, tagged_only = TRUE) else character()
+  ref <- if (nrow(evals)) .reference_hashes(evals, settings) else character()
 
   if (!force) {
-    mn <- max(1L, int(settings$reference_min_configs, 20L))
-    mx <- int(settings$reference_max_configs, 3L * mn)
-    # reference_max_configs = 0 turns the gate OFF, the same way 0 disables reference_every and
-    # reference_stability_draws. Checked before the floor-wins rule below, which would otherwise
-    # lift a deliberate 0 back to the floor.
-    if (mx <= 0L) return(NULL)
-    # The floor is a requirement and this is only a ceiling on open-ended drawing, so the floor
-    # wins when the two disagree.
-    mx <- max(mn, mx)
-    # Past the cap the search proceeds whatever the estimate says, including a genuine 0: a
-    # domain whose configurations do not differ is a finding, not a reason to draw forever.
-    if (length(ref) >= mx) return(NULL)
-    if (length(ref) >= mn) {
-      # Only between the floor and the cap is this computed here, so the duplicate call
-      # aggregate_scores() makes on the same step is bounded to that window -- 26 small fits
-      # against a ~29 min evaluation.
+    want <- int(settings$n_random_reference_configs, 20L)
+    if (want <= 0L) return(NULL)            # 0 turns the gate off
+    # Usably scored, not merely drawn: an infeasible evaluation contributes nothing to the
+    # variance fit the population exists to support.
+    scored <- if (length(ref)) {
       fw <- .fisher_weights(evals, .min_test(settings), .weight_cap(settings))
-      if (is.finite(.reference_sd_config(fw, settings))) return(NULL)
-      # Declined for a reason MORE DRAWS CANNOT FIX -- a single trial in the domain, or no
-      # lme4 -- so drawing to the cap would spend the budget on nothing. The other reasons
-      # .blup_skip_reason() gives (too few configs, no trial with two configs) are exactly
-      # what another draw addresses, so those keep drawing.
-      why <- .blup_skip_reason(fw[fw$config_hash %in% ref, , drop = FALSE])
-      if (!is.null(why) && (grepl("1 distinct trial", why) || grepl("lme4", why)))
-        return(NULL)
-    }
+      dplyr::n_distinct(fw$config_hash[fw$.usable & fw$config_hash %in% ref])
+    } else 0L
+    if (scored >= want) return(NULL)
   }
 
   # `replicate = FALSE` is run_optimizer.R's retry after a replication pick had no trial left
@@ -951,10 +902,7 @@ choose_trial <- function(con, settings, conn = NULL, cfg_hash = NULL, universe =
       return(list(cfg = config_from_json(json), source = "replicate"))
     }
   }
-  # random_init for the gate, random_reference for the mode: both count as reference draws
-  # (.REFERENCE_SOURCES) and are kept apart only so the log says which spent the step.
-  list(cfg = fresh_random(done_hashes),
-       source = if (force) "random_reference" else "random_init")
+  list(cfg = fresh_random(done_hashes), source = "random_reference")
 }
 
 choose_config <- function(con, settings, universe = NULL, replicate = TRUE) {
@@ -993,14 +941,13 @@ choose_config <- function(con, settings, universe = NULL, replicate = TRUE) {
 
   # Phase 1c: the gate. No search until this slice has its own randomly-drawn population,
   # because every score-level estimate downstream is shrunk and ranked on an sd_config taken
-  # from it; without one the shrinkage falls back to the fit's own estimate, which is what
-  # collapses as the search concentrates (0.0000 on two of the six 0.9.0 runs, every
-  # configuration then tied at the grand mean).
+  # from it; without one the shrinkage falls back to the fit's own estimate, which collapses to
+  # 0 as the search concentrates and ties every configuration at the grand mean
+  # (SEARCH_ALGORITHM.md section 11).
   #
   # Ahead of replication, so the inherited rows' config_replication floor waits for it: the
-  # preamble is ~80 evaluations at the default 20 x 4, two to three hours on 22 workers against
-  # a 3-day window, and ranking those inherited rows before there is anything to rank them with
-  # is the thing being fixed.
+  # preamble is ~80 evaluations at the default 20 x 4, and ranking inherited rows before there
+  # is anything to rank them with is the thing this exists to stop.
   ref_step <- .reference_step(evals, settings, universe, done_hashes, replicate = replicate)
   if (!is.null(ref_step)) return(ref_step)
 
@@ -1024,29 +971,7 @@ choose_config <- function(con, settings, universe = NULL, replicate = TRUE) {
     }
   }
 
-  # Phase 3: random exploration until the surrogate has enough to learn from.
-  if (n_scored < settings$n_random_init) {
-    return(list(cfg = fresh_random(done_hashes), source = "random_init"))
-  }
-
-  # Phase 3b: a PERSISTENT reference draw. n_random_init is a one-time gate on a cumulative
-  # count, so once it is passed the reference population never grows again and the sd_config
-  # estimate taken from it (.reference_sd_config) stops improving -- it stays frozen at whatever
-  # the first n_random_init configurations could support. This rate keeps it growing: 1 step in
-  # `reference_every` draws a fresh configuration however mature the run is.
-  #
-  # Placed after replication so it cannot preempt the config_replication floor, and before
-  # acquisition so it is the acquisition budget it spends -- which is the honest accounting,
-  # since its purpose is to buy an unbiased view of the space at the cost of exploitation.
-  # Keyed on the store's row count plus the worker index, exactly as replicate_every is, so one
-  # worker alternates over time and N workers split at any instant without lockstep.
-  ref_every <- suppressWarnings(as.integer(settings$reference_every %||% 0L))
-  if (length(ref_every) && !is.na(ref_every) && ref_every >= 2L &&
-      (nrow(evals) + w) %% ref_every == 0L) {
-    return(list(cfg = fresh_random(done_hashes), source = "random_reference"))
-  }
-
-  # Phase 4: surrogate-guided. Three ways to handle the trial effect, most structured first:
+  # Phase 3: surrogate-guided. Three ways to handle the trial effect, most structured first:
   #   MERF     one row per (config, trial), the trial effect a shrunken random effect fitted
   #            outside the forest. Costs one variance parameter rather than competing for tree
   #            structure, and predicts the trial-marginal value directly.
@@ -1057,8 +982,8 @@ choose_config <- function(con, settings, universe = NULL, replicate = TRUE) {
   scored  <- agg |> dplyr::filter(is.finite(mean_score))
   # The surrogate trains on the SAME rows the estimator ranks on, at the SAME weights: one
   # usability floor and one weight cap, both from settings, both applied by .fisher_weights().
-  # It used to take every finite score at equal weight, which trained it on rows
-  # aggregate_scores() discards and let a 900-accession correlation count no more than a
+  # Do not feed it every finite score at equal weight -- that trains it on rows
+  # aggregate_scores() discards and lets a 900-accession correlation count no more than a
   # 12-accession one (LESSONS #36).
   rows    <- .fisher_weights(evals, .min_test(settings), .weight_cap(settings)) |>
                dplyr::filter(.usable)
@@ -1073,9 +998,7 @@ choose_config <- function(con, settings, universe = NULL, replicate = TRUE) {
   # surrogate_method names the most structured one to attempt; the trial effect needs at least
   # two trials either way.
   want    <- settings$surrogate_method %||% "merf"
-  # How many rows a forest needs before it is worth fitting. This was settings$n_random_init
-  # until 2026-11-03, which tied "how long to explore at random" to "how much data a regression
-  # needs" -- two unrelated quantities that could not then be tuned apart.
+  # How many rows a forest needs before it is worth fitting.
   min_obs <- .surrogate_min_obs(settings)
   grouped <- nrow(rows) > 0 && dplyr::n_distinct(rows$trial_id) >= 2L
   mode    <- "pooled"

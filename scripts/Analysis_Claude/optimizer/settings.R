@@ -152,24 +152,14 @@ optimizer_settings <- function(local_overrides = TRUE, extra = NULL) {
     surrogate_method = "merf",
 
     # ---- search behaviour -------------------------------------------------
-    # n_random_init is a BUDGET: draw configs at random until this many have a finite
-    # mean_score, then let acquisition take over. It is a one-time gate on a cumulative count,
-    # so raising it on a run that is already past it does nothing. `reference_every` below is
-    # the persistent rate, and is the knob that keeps the reference population growing. This key
-    # is run-defining only under run_identity = "experiment"; under "target" it is policy and
-    # can be changed on a live run. See SEARCH_ALGORITHM.md §13.
-    n_random_init       = 25,    # random configs before the surrogate takes over
     # surrogate_min_obs is a STATISTICAL FLOOR: rows a forest needs before it is worth fitting
-    # at all. Until 2026-11-03 this was n_random_init itself, which meant "explore longer" and
-    # "demand more data per tree" could not be set apart. Not run-defining.
+    # at all, as against n_random_reference_configs below, which is a budget in
+    # CONFIGURATIONS. Not run-defining.
     #
     # It counts whatever rows the chosen mode fits on, and the modes differ: merf and blocked
-    # get one row per (config, trial), pooled gets one row per CONFIG. So a value above
-    # n_random_init leaves pooled permanently unfittable -- phase 3 guarantees only
-    # n_random_init scored configs before acquisition begins -- and the search falls through to
-    # random_fallback instead. That is safe but wasteful, so keep this <= n_random_init unless
-    # you intend to retire the pooled fallback. Defaulting both to 25 preserves the behaviour
-    # the single coupled setting gave.
+    # get one row per (config, trial), pooled gets one row per CONFIG. So a value far above
+    # n_random_reference_configs can leave pooled unfittable and the search falls through to
+    # random_fallback, which is safe but wasteful.
     surrogate_min_obs   = 25,    # rows required before a surrogate is fitted
     incumbent_min_reps  = 2,     # trials a config needs before it can be "incumbent"
     ei_xi               = 0.01,  # Expected-Improvement exploration constant
@@ -266,71 +256,49 @@ optimizer_settings <- function(local_overrides = TRUE, extra = NULL) {
     # configurations the SEARCH CHOSE to evaluate -- which narrows as the search concentrates,
     # so the prior tightens because the search succeeded, and every BLUP collapses toward the
     # grand mean (SEARCH_ALGORITHM.md §11).
-    #   "reference"  estimate it on the configurations drawn WITHOUT the surrogate -- the Phase
-    #                3 random draws, read off evals.source -- and re-shrink on that. Seeds are
-    #                excluded: five hand-picked submissions are not a sample of the space.
-    #   "fitted"     the whole-population REML estimate, i.e. the behaviour before 2026-11-03.
+    #   "reference"  estimate it on the configurations drawn WITHOUT the surrogate -- the
+    #                randomly-drawn reference population, read off evals.source -- and
+    #                re-shrink on that. Seeds are excluded: five hand-picked submissions are
+    #                not a sample of the space.
+    #   "fitted"     the whole-population REML estimate.
     # Falls back to "fitted" silently whenever the reference estimate cannot be had, which the
-    # report states; `source` has only been stored since 2026-11-03, so for older rows the
-    # reference set is inferred from arrival order (.reference_hashes()). Not run-defining: it
-    # changes an estimate derived from rows, not what any row means.
+    # report states. Not run-defining: it changes an estimate derived from rows, not what any
+    # row means.
     sd_config_source      = "reference",
-    reference_min_configs = 20,  # reference configs required before that estimate is trusted
-    # The CAP on the gate above (R/optimizer.R Phase 1c). Having reached
-    # reference_min_configs the gate keeps drawing while .reference_sd_config() still declines,
-    # because 20 configurations are a floor on the COUNT and say nothing about whether the
-    # estimate off them survives its stability check. This is where that stops: past this many
-    # randomly-drawn configurations the search proceeds whatever the estimate says, including a
-    # genuine 0 -- a domain whose configurations really do not differ is a finding, not a
-    # reason to draw forever. 3x the floor by default, which is ~240 evaluations at
-    # reference_replication = 4.
+    # THE SIZE OF THE RANDOMLY-DRAWN REFERENCE POPULATION, and the whole of the gate in
+    # R/optimizer.R Phase 1c: no search happens on a slice until this many randomly-drawn
+    # configurations have a USABLE score, because every score-level estimate downstream is
+    # shrunk on an sd_config taken from them.
     #
-    # THE FLOOR WINS if this is set below it: the effective cap is
-    # max(reference_min_configs, reference_max_configs), because the floor is a requirement and
-    # this is only a ceiling on open-ended drawing. Validating the pair against each other
-    # instead would refuse a perfectly good `reference_min_configs = 500` for a setting nobody
-    # changed.
+    # Counted on usable scores, not on draws: .reference_sd_config() fits a variance component
+    # and an infeasible evaluation contributes nothing to it, so counting draws would stop the
+    # gate short of what the estimate needs.
     #
     # 0 TURNS THE GATE OFF -- the search starts immediately, whatever the randomly-drawn
-    # population looks like -- as 0 disables reference_every and reference_stability_draws. That
-    # is pre-2026-12-16 behaviour, and what a caller exercising a later phase on a small fixture
-    # wants (tests/test_subtasks.R).
-    reference_max_configs = 60,
+    # population looks like -- as 0 disables reference_stability_draws. That is what a caller
+    # exercising a later phase on a small fixture wants (tests/test_subtasks.R).
+    n_random_reference_configs = 20,
     # The reference sd_config becomes a FIXED prior with no allowance for its own uncertainty,
-    # and it is fitted on ~20-odd configurations with one or two rows each, so it can be large,
-    # confident and meaningless. Each draw refits on two thirds of the reference
+    # and it is fitted on a few dozen configurations with one or two rows each, so it can be
+    # large, confident and meaningless. Each draw refits on two thirds of the reference
     # configurations; the estimate is rejected (and the fitted value kept) when too many draws
-    # collapse to the boundary. Measured: this is what separates a trustworthy 0.0246 on
-    # 9a2664962c01 from a 0.0517 on e7517df121d5 whose subsample IQR is 0.0000-0.0924. A few
-    # extra fits on a few dozen rows, against an evaluation that takes tens of minutes. 0
-    # disables the gate. The draws are seeded from the reference set itself, so the verdict is a
-    # function of the evidence and does not flip between iterations on unchanged data.
+    # collapse to the boundary. A few extra fits on a few dozen rows, against an evaluation
+    # that takes tens of minutes. 0 disables the gate. The draws are seeded from the reference
+    # set itself, so the verdict is a function of the evidence and does not flip between
+    # iterations on unchanged data. docs/LESSONS.md #44.
     reference_stability_draws = 25,
-    # A PERSISTENT exploration rate, which n_random_init is not: that is a one-time gate on a
-    # cumulative count, so once it is passed the reference population never grows again and its
-    # sd_config estimate stops improving. 1 step in this many draws a fresh random
-    # configuration no matter how mature the run is, logged as source = "random_reference" so it
-    # is distinguishable in the log while counting as a reference draw. 0 disables, restoring
-    # the frozen reference population.
-    reference_every       = 20,
     # Evaluations a REFERENCE configuration earns, against config_replication for everything
     # else. A variance component needs replication WITHIN level: at config_replication = 2 the
-    # reference fit rests on about two rows per configuration, which was thin enough on one real
-    # run (7d75f214584a) for it to return a boundary 0 and decline. Served through the RATIONED
-    # tier of .replication_backlog(), never the unrationed floor, so a large value here cannot
-    # starve the search. <= config_replication disables it.
+    # reference fit rests on about two rows per configuration, thin enough to return a boundary
+    # 0 and be declined. Served through the RATIONED tier of .replication_backlog(), never the
+    # unrationed floor, so a large value here cannot starve the search. <= config_replication
+    # disables it.
     reference_replication = 4,
     # REFERENCE-ONLY MODE. The run does nothing but build the reference population: every step
     # draws a fresh random configuration, or tops one up to the replication floor, and the
-    # surrogate is never consulted. For a domain whose reference population never reached
-    # reference_min_configs, so .reference_sd_config() declines and selection falls back to the
-    # fitted sd_config it exists to distrust.
-    #
-    # WHY A SEPARATE MODE AND NOT A BIGGER reference_every. That rate is applied only to steps
-    # that REACH phase 3b, and the unrationed config_replication floor in phase 2 returns before
-    # it: on the 0.9.0 rows, 76% of steps went to replication and the reference draws are 1 in
-    # 20.5 of the remainder -- exactly the stated rate, on a quarter of the steps. Even
-    # reference_every = 2 would leave the floor in front of it.
+    # surrogate is never consulted. For topping up a domain whose reference population is short
+    # of n_random_reference_configs, so .reference_sd_config() declines and selection falls back
+    # to the fitted sd_config it exists to distrust.
     #
     # It is search POLICY, so it is not in .RUN_SIGNATURE_KEYS_TARGET: the rows land in the SAME
     # run as the evaluations already there, which is the whole point -- a reference population
@@ -422,10 +390,10 @@ optimizer_settings <- function(local_overrides = TRUE, extra = NULL) {
     #   "target"      a run is a TARGET. Identified by optimize_scheme, target_domain,
     #                 focal_trait_db_id, min_trial_acc and simulate -- the keys that change what
     #                 a stored score MEANS. Search policy (trial_replication,
-    #                 config_replication, replicate_every, contender_z, n_random_init) can then
+    #                 config_replication, replicate_every, contender_z) can then
     #                 be retuned without starting a new run, so evidence keeps accumulating on
     #                 one domain while the method improves.
-    #   "experiment"  a run is an EXPERIMENT. All ten keys identify it, so every policy change
+    #   "experiment"  a run is an EXPERIMENT. All nine keys identify it, so every policy change
     #                 starts a fresh run. Use this to compare search policies against each other.
     # Switching between them rotates run_id ONCE, because the two hashes differ; after that the
     # chosen reading is stable. It does NOT change which rows the search reads -- that is the
@@ -502,7 +470,10 @@ optimizer_settings <- function(local_overrides = TRUE, extra = NULL) {
   if (length(s$run_identity) != 1L || !(s$run_identity %in% c("target", "experiment")))
     stop("run_identity must be one of target, experiment -- got: ",
          paste(s$run_identity, collapse = ", "))
-  for (nm in c("reference_every", "reference_replication", "reference_stability_draws")) {
+  # n_random_reference_configs is here, not with n_parents below, because 0 is meaningful: it
+  # turns the Phase 1c gate off.
+  for (nm in c("n_random_reference_configs", "reference_replication",
+               "reference_stability_draws")) {
     v <- suppressWarnings(as.integer(s[[nm]]))
     if (length(v) != 1L || is.na(v) || v < 0L)
       stop(nm, " must be a single integer >= 0 -- got: ", paste(s[[nm]], collapse = ", "))
@@ -524,7 +495,7 @@ optimizer_settings <- function(local_overrides = TRUE, extra = NULL) {
       stop(nm, " must be a single finite number >= 0 -- got: ",
            paste(s[[nm]], collapse = ", "))
   }
-  for (nm in c("n_parents", "n_elites", "reference_min_configs", "reference_max_configs")) {
+  for (nm in c("n_parents", "n_elites")) {
     v <- suppressWarnings(as.integer(s[[nm]]))
     if (length(v) != 1L || is.na(v) || v < 1L)
       stop(nm, " must be a single integer >= 1 -- got: ", paste(s[[nm]], collapse = ", "))

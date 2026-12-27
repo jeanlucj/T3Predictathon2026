@@ -53,7 +53,7 @@ Read this once; the rest of the document uses these words in exactly these sense
 | **leader** | The configuration with the highest `mean_score` at a given moment. Not a stored object; recomputed from scratch at every step. |
 | **incumbent** | The leader restricted to configurations with at least `incumbent_min_reps` usable evaluations. **Report-only** (`R/report.R:119`); the search never consults it. |
 | **run** | A history of evaluations that belong together. What "together" means is a setting: under `run_identity = "target"` (the default) a run is one optimization target and its policy may change within it; under `"experiment"` a run is one target *and* one fixed policy. §13. |
-| **reference population** | The configurations drawn WITHOUT reference to the surrogate -- the Phase 3 random draws, the Phase 3b persistent draws and the Phase 5 fallback, read off `evals.source`; seeds excluded. A sample of the configuration *space*, as against the full evaluated set, which is a sample of the search's *trajectory*. `sd_config` is estimated on it (§11). |
+| **reference population** | The configurations drawn WITHOUT reference to the surrogate -- the Phase 1b/1c random draws and the Phase 4 fallback, read off `evals.source`; seeds excluded. A sample of the configuration *space*, as against the full evaluated set, which is a sample of the search's *trajectory*. `sd_config` is estimated on it (§11). |
 | **parent** | A configuration used for crossover and mutation. The in-play set of §7, ordered by UCB, capped at `n_parents` (32) and floored at `n_elites` (8) -- `get_parents`, `R/optimizer.R`. No replication requirement. |
 | **elite** | One of the top `n_elites` (8) configurations by `mean_score` (`get_elites`). Since 2026-11-04 this is only the **floor** under the parent pool, for the case where the random-effects fit did not run and there is no `se` to rank on; before that it *was* the parent pool (`LESSONS.md` #42). |
 | **surrogate** | The model that predicts a configuration's score from its features, so candidates can be ranked without running them. A bag of 300 `rpart` regression trees (`R/surrogate.R`). |
@@ -115,7 +115,7 @@ trials from anywhere in the database.
 5. `store_eval` writes one row: the config JSON, trial id, scheme, score, `n_test`, status,
    failure reason, timing, memory, build, `run_id`, and **`source`** -- which phase of
    `choose_config` proposed the configuration. `source` is what distinguishes the rows chosen
-   *independently of the surrogate* (`seed:*`, `random_init`, `random_fallback`) from the rows
+   *independently of the surrogate* (`seed:*`, `random_reference`, `random_fallback`) from the rows
    the surrogate chose, and those are the only unbiased sample of the configuration universe the
    store contains -- see §11 on why that matters for `sd_config`. It has been logged since the
    first build and **stored only since 2026-11-03**, so archived rows carry `NA` and cannot be
@@ -398,6 +398,38 @@ slice. Worker `w` takes the `((w-1) mod length(undone)) + 1`-th un-done seed, so
 start six different seeds instead of all six starting Prediction1 (selection sees only what has
 *finished*, never what is in flight).
 
+### Phase 1c -- the gate: no search without a randomly-drawn population for THIS slice
+
+Before replication, acquisition or anything else, `.reference_step()` asks whether this slice has
+its own randomly-drawn configurations, counted as those whose **first row in the slice** was
+tagged a random draw (`.reference_hashes()`) **and** which carry a usable score. While the count
+is below `n_random_reference_configs` (20), every step is a fresh draw
+(`source = "random_reference"`) or a top-up of one already drawn, carried to
+`max(config_replication, reference_replication)` evaluations before the next is drawn. At the
+target the gate returns `NULL` for the rest of the run and never fires again.
+
+One number, two reasons it is counted the way it is:
+
+| | |
+|---|---|
+| tagged draws only | a slice arrives pre-populated -- universes overlap and `filter_evals_to_universe()` keeps any evaluation whose **trial** is in the list whoever produced it -- so counting scored configurations of any origin lets an inherited, surrogate-chosen population satisfy a gate meant to be satisfied by random draws (LESSONS #46) |
+| usably scored, not merely drawn | `.reference_sd_config()` needs that many configurations with a usable score to fit a variance component; an infeasible evaluation contributes nothing, so counting draws stops the gate short of what the estimate needs |
+
+`n_random_reference_configs = 0` turns the gate off entirely, which is what a test exercising a
+later phase on a small fixture wants.
+
+**The gate does not wait for the estimate to come good.** Reaching the target releases it whatever
+`.reference_sd_config()` then returns, **including a genuine 0** -- a domain whose configurations
+do not differ is a finding, not a reason to draw forever. The 24-trial MSU/Big6 CV00 slice is that
+case: 33 reference configurations, `sd_config` fitted at 0 on both the reference population and all
+2656 configurations, and 68% of the stability draws at the boundary. No number of further draws
+changes it, and `sd_config_source` falls back to `fitted` with the report saying so (§11).
+
+**What it costs.** 20 × 4 = ~80 evaluations. **What it defers**: the `config_replication` floor,
+for its duration -- including the seeds' second evaluation. Deferred, not denied; Phase 2 catches
+up as soon as the gate releases. The alternative order is worse: on a pre-populated slice the floor
+has hundreds of inherited singletons to serve first, which is the starvation being fixed.
+
 ### Phase 2 -- replication
 
 `.replication_backlog` (`R/optimizer.R:384`) builds two tiers from the run's slice:
@@ -423,68 +455,11 @@ pool <- if (length(bl$base)) bl$base
   a lone worker alternates over time and N workers split without lockstep.
 - Within whichever pool is chosen, worker `w` takes entry `((w-1) mod |pool|) + 1`.
 
-### Phase 1c -- the gate: no search without a randomly-drawn population for THIS slice
-
-Before replication, acquisition or anything else, `.reference_step()` asks whether this slice has
-its own randomly-drawn configurations, counted as `.reference_hashes(tagged_only = TRUE)` — those
-whose **first row in the slice** was a random draw, so inherited rows cannot flatter the count.
-While it does not, every step is a fresh draw (`source = "random_init"`) or a top-up of one
-already drawn, carried to `max(config_replication, reference_replication)` evaluations before the
-next is drawn.
-
-It releases on the first of three conditions:
-
-| | |
-|---|---|
-| `reference_min_configs` (20) reached **and** `.reference_sd_config()` returns a usable value | the normal exit |
-| `reference_max_configs` (60) reached | the cap. The search proceeds whatever the estimate says, **including a genuine 0** — a domain whose configurations do not differ is a finding, not a reason to draw forever |
-| the estimate is declined for a reason more draws cannot fix | one distinct trial in the domain, or no lme4; `.blup_skip_reason()` names it. The other reasons it gives are what another draw addresses, so those keep drawing |
-
-`reference_max_configs = 0` turns the gate off entirely, as 0 disables `reference_every`.
-
-**Why this and not `n_random_init`.** That gate counts *scored* configurations in the slice, and a
-slice arrives pre-populated: universes overlap, `filter_evals_to_universe()` keeps any evaluation
-whose **trial** is in the list whoever produced it, and on the six build-0.9.0 runs **73–100% of
-each slice's configurations were first evaluated before that run started** — one of them 100%. So
-`n_scored` was past `n_random_init` on step one, Phase 3 never fired (`random_init` has zero rows
-anywhere in the store), and four of six domains sat at 3–12 randomly-drawn configurations against
-a floor of 20. An inherited, surrogate-chosen population satisfied a gate meant to be satisfied by
-random draws.
-
-**What it costs.** 20 × 4 = ~80 evaluations, two to three hours on 22 workers against a 3-day
-window. **What it defers**: the `config_replication` floor, for its duration — including the
-seeds' second evaluation. Deferred, not denied; Phase 2 catches up as soon as the gate releases.
-The alternative order was considered and is worse: on a pre-populated slice the floor has hundreds
-of inherited singletons to serve first, which is the starvation being fixed.
-
-### Phase 3 -- random initialization
-
-Until `n_random_init` (25) distinct configurations have a finite `mean_score`, draw a fresh
-random configuration whose hash is not already in the slice. Logged as `source = "random_init"`.
-Now rarely the binding gate — Phase 1c is the stronger condition and runs first — but kept: it is
-run-defining under `run_identity = "experiment"`.
-
-### Phase 3b -- the persistent reference rate
-
-One step in `reference_every` (20) draws a fresh random configuration **however mature the run
-is**, logged as `source = "random_reference"`. Keyed on the store's row count plus the worker
-index, exactly as `replicate_every` is, so one worker alternates over time and N workers split
-at any instant without lockstep.
-
-This exists because `n_random_init` is a one-time gate on a cumulative count: once it is passed
-the reference population never grows again, and the `sd_config` estimated from it (§11) is frozen
-at whatever the first 25 configurations could support -- which on one real run was not enough to
-support anything. A rate, not a budget.
-
-It sits after replication so it cannot preempt the `config_replication` floor, and before
-acquisition so the 5% it costs is taken out of exploitation. That is the honest accounting: its
-purpose is to buy an unbiased view of the space, and exploitation is what pays for it.
-
-### Phase 4 -- surrogate-guided
+### Phase 3 -- surrogate-guided
 
 Fit a surrogate, propose candidates, pick the one with the highest EI. Detailed in §8.
 
-### Phase 5 -- fallback
+### Phase 4 -- fallback
 
 If the surrogate cannot be fitted at all, a fresh random configuration.
 
@@ -734,11 +709,10 @@ random `sqrt(p)` subset of features.
 
 A mode needs `settings$surrogate_min_obs` (25) rows to be attempted at all. **That counts the
 rows of whichever mode is being tried, and the modes count differently**: MERF and BLOCKED get
-one row per `(config, trial)`, POOLED gets one row per configuration. So a threshold above
-`n_random_init` leaves POOLED permanently unfittable, since Phase 3 guarantees only
-`n_random_init` scored configurations before acquisition starts. Until 2026-11-03 this threshold
-*was* `n_random_init`, which is why the two defaults are equal and why the coupling went
-unnoticed: it silently guaranteed POOLED could always fit (`LESSONS.md` #39).
+one row per `(config, trial)`, POOLED gets one row per configuration. So a threshold far above the number of
+configurations the gate guarantees leaves POOLED unfittable and the search falls through to the
+random fallback -- safe but wasteful. The two defaults are equal for that reason
+(`LESSONS.md` #39, #46).
 
 ### 8.3 Prediction, and the uncertainty floor
 
@@ -1080,16 +1054,14 @@ Three things that table says:
 
 ### Three things that had to be added before the repair was safe
 
-**1. The reference population has to keep growing.** `n_random_init` is a one-time gate on a
-cumulative count, so when Phase 3 ends the reference population is frozen at 25 configurations
-and its estimate never improves. At `config_replication` = 2 that is roughly two rows each --
-thin enough on `7d75f214584a` that the reference fit returns a boundary 0 and declines
-altogether. Two settings address it: `reference_every` (§5 Phase 3b) draws a fresh random
-configuration one step in 20 forever, and `reference_replication` (4, against 2 for everything
-else) gives reference configurations extra evaluations through the *rationed* tier of
-`.replication_backlog` -- never the unrationed floor, which would let a reference target preempt
-the whole search. Neither helps retroactively: on the runs measured here the population is still
-the frozen 25.
+**1. The reference population has to be built on purpose, before the search.** A count of scored
+configurations is not a count of randomly-drawn ones, and on a pre-populated slice the two differ
+by orders of magnitude, so a budget expressed in the first never spends anything (LESSONS #46).
+`n_random_reference_configs` (§5 Phase 1c) is therefore counted on tagged draws with a usable
+score, and `reference_replication` (4, against 2 for everything else) gives those configurations
+extra evaluations through the *rationed* tier of `.replication_backlog` -- never the unrationed
+floor, which would let a reference target preempt the whole search. Reaching the count without
+replication behind it buys nothing: configurations with one row each return a boundary 0.
 
 **2. The pin must change the prior and nothing else.** The first implementation recomputed the
 configuration effects from trial-adjusted deviations with the one-way analytic form, which
@@ -1126,35 +1098,27 @@ carried by a handful of configurations rather than by the population, and it is 
 then keeps its own fitted estimate, which is the pre-2026-11-03 behaviour. **Stability = does
 this number survive dropping a third of the evidence behind it.**
 
-*Why the counts below are in the twenties, and whether they stay there.* Those are the **seven
-stored runs**, all of which predate `reference_every`. On them the reference population is the
-one-time `n_random_init` = 25 cohort, frozen the moment Phase 3 ended -- and `source` was not
-recorded before 2026-11-03, so the set is reconstructed from arrival order. Measured sizes, in
-configurations that produced a usable score: 20, 20, 24, 24, 25, 25, 25. Going forward the
-population **does** grow without bound: `reference_every` = 20 draws a fresh
-surrogate-independent configuration one iteration in twenty, forever. But it grows slowly in the
-unit that matters -- about one configuration per 20 evaluations, so roughly 500 evaluations to
-double a 25-configuration population -- which is why growth and the gate were added together.
+*Why the counts below are in the twenties.* Those are the **seven stored runs**, whose reference
+populations were built before the gate existed. Measured sizes, in configurations that produced a
+usable score: 20, 20, 24, 24, 25, 25, 25. A population of that size is exactly the regime the gate
+is calibrated for, which is why the resampling test and the population target were added together.
 
-> **Measured on the build-0.9.0 rows (2026-12-16), and it is four times slower than that.**
-> `reference_every` is applied only to the steps that *reach* Phase 3b, and Phase 2's
-> unrationed `config_replication` floor returns before it. Of 14,106 rows: `replicate` 10,660
-> (76%), `acquisition_merf` 3,278, `random_reference` **168**, and `random_init` /
-> `random_fallback` **zero**. So 168/3,446 = 1 in 20.5 of the steps that got past replication --
-> the stated rate exactly, on a quarter of the steps, for an effective 1 in 84 overall. Six
-> domains then split those 168 draws, and four of them held **3, 5, 7 and 12** reference
-> configurations against a `reference_min_configs` of 20: no pin, `sd_config` fitted at 0.0000
-> in two of them, and every configuration tied at the grand mean. `n_random_init` spent nothing
-> because it is a one-time gate on a cumulative count and those runs restored a store already
-> past it. **`reference_only` (below) is the answer to this**; raising `reference_every` is not,
-> since the floor stays in front of it at any rate.
+> **Why a rate was abandoned in favour of the gate (measured 2026-12-16).** A persistent
+> exploration rate -- one step in 20 drawing a fresh random configuration, however mature the run
+> -- was applied only to the steps that got past Phase 2's unrationed `config_replication` floor,
+> and the floor returns first. Of 14,106 rows: `replicate` 10,660 (76%), `acquisition_merf` 3,278,
+> random draws **168**. That is the stated rate exactly, on a quarter of the steps, for an
+> effective 1 in 84 overall. Six domains then split those 168 draws, and four held **3, 5, 7 and
+> 12** reference configurations against a target of 20: no pin, `sd_config` fitted at 0.0000 in two
+> of them, every configuration tied at the grand mean. No value of the rate fixes it, since the
+> floor stays in front of it at any rate. LESSONS #46.
 
 ### The gate, and `reference_only` -- two ways to get a population
 
-The durable fix is **Phase 1c** (§5): no search until the slice has `reference_min_configs`
-randomly-drawn configurations with replication behind them, capped at `reference_max_configs`.
-That makes the failure measured above self-correcting — a run restarting on a thin domain builds
-its population first.
+The durable fix is **Phase 1c** (§5): no search until the slice has `n_random_reference_configs`
+randomly-drawn, usably-scored configurations with replication behind them. That makes the failure
+measured above self-correcting — a run restarting on a thin domain builds its population first,
+and one number bounds the preamble.
 
 `reference_only` is the same step with the exit disabled, for repairing a domain whose
 evaluations are already in the store.
@@ -1198,10 +1162,10 @@ that count, because its 25 configurations are spread over 24 trials and few of t
 Resampling measures whether the answer depends on which configurations were drawn; a row count
 is only a proxy for that.
 
-Two properties the gate needs and did not get for free. The subsample size was
-`max(reference_min_configs, 2n/3)`, which with 24 configurations and a floor of 20 can drop only
-four, so the probe was weaker than the threshold was calibrated against; it is now
-`max(12, ceil(2n/3))`, independent of the acceptance floor. And the draws came from the ambient
+Two properties the gate needs and does not get for free. The subsample size is
+`max(12, ceil(2n/3))`, a fixed floor rather than one derived from the acceptance threshold: sized
+off the threshold it can drop only a handful of configurations, making the probe weaker than the
+decision was calibrated against. And the draws came from the ambient
 RNG, which made the verdict a coin flip **re-rolled at every call** — the same evidence could
 pin 0.0517 on one iteration and fall back on the next, the very thrashing §7 is for. The draws
 are now seeded from a hash of the reference configurations, and the caller's stream is restored
@@ -1304,27 +1268,26 @@ about the current code, not a recommendation.
     9th to 32nd breeds but is not deepened.
 19. **Under the default `run_identity = "target"`, none of the settings that decide what is in
     play is run-defining.** `contender_rule`, `resolution_delta`, `sd_config_source`,
-    `reference_every` and -- under `"target"` -- `contender_z` are all policy, so the selection
-    rule is re-tunable on a live run. That is the point of §13, and also the thing to be careful
+    `n_random_reference_configs` and -- under `"target"` -- `contender_z` are all policy, so the
+    selection rule is re-tunable on a live run. That is the point of §13, and also the thing to be careful
     about: two stretches of one run's history can have been selected under different rules with
     nothing in the row to say so.
-20. **The persistent reference rate spends the acquisition budget, not the replication budget.**
-    Phase 3b sits after replication and before acquisition, so `reference_every = 20` costs 5%
-    of the steps that would otherwise have gone to EI, and 0% of the `config_replication` floor.
-    **Which is also why it is nearly inert**: those steps are a quarter of the total, so the
-    stated 1-in-20 is 1-in-84 of the run, and four of six real domains never reached
-    `reference_min_configs` (§11, Measured). `reference_only` exists because no value of
-    `reference_every` fixes that -- the unrationed floor returns first at any rate.
+20. **The reference population is built before the search, not alongside it.** Phase 1c runs
+    ahead of replication and acquisition alike, so its ~100 evaluations defer the
+    `config_replication` floor rather than competing with EI. A rate applied *inside* the search
+    was tried and is nearly inert -- the unrationed floor returns in front of it at any rate
+    (§11, Measured). `reference_only` is the same step with the exit disabled, for a domain whose
+    rows are already in the store.
 21. **Reference replication is rationed; the `config_replication` floor is not.** A reference
     configuration short of `reference_replication` joins `extra`, the tier `replicate_every`
     rations, so a large `reference_replication` cannot starve the search (§11).
-22. **Reference replication requires a recorded `source`; the reference `sd_config` estimate
-    does not.** `.reference_hashes(tagged_only = TRUE)` for the first, `FALSE` for the second.
-    Spending an evaluation is an action and rests on a fact; estimating a variance from rows
-    already in hand is retrospective, and on a store written before 2026-11-03 the arrival-order
-    inference is the only thing available. That inference also fails in the direction that
-    matters for spending: on a small or untagged store "the first `n_random_init`
-    configurations" is most of the store.
+22. **The reference population is defined by a recorded `source` tag and by nothing else.**
+    `.reference_hashes()` reads the tag from each configuration's FIRST row in the slice. Rows
+    written before tagging began on 2026-11-03 carry none and are not a reference population for
+    any purpose -- neither for spending an evaluation nor for estimating a variance. The
+    arrival-order inference that used to stand in for them is gone: on a store holding several
+    overlapping runs it named whichever configurations arrived first, surrogate-chosen ones
+    included (LESSONS #46).
 
 ---
 
@@ -1334,7 +1297,7 @@ about the current code, not a recommendation.
 .RUN_SIGNATURE_KEYS_TARGET <- c("optimize_scheme", "target_domain", "focal_trait_db_id",
                                 "min_trial_acc", "simulate")
 .RUN_SIGNATURE_KEYS_POLICY <- c("trial_replication", "config_replication",
-                                "replicate_every", "contender_z", "n_random_init")
+                                "replicate_every", "contender_z")
 
 .run_signature_keys <- function(settings)
   if (identical(settings$run_identity %||% "target", "experiment")) .RUN_SIGNATURE_KEYS
@@ -1346,19 +1309,19 @@ run_id_for <- function(settings, build)
 (`R/store.R`.) Same keys, same build, same `run_id`, and the run resumes — inheriting the trial
 universe pinned when it was first recorded.
 
-**Apply the test "does this change what a stored row *means*" and the ten keys split in two.**
+**Apply the test "does this change what a stored row *means*" and the nine keys split in two.**
 
 | | keys | why |
 |---|---|---|
 | **The target** | `optimize_scheme`, `target_domain`, `focal_trait_db_id`, `min_trial_acc`, `simulate` | Each changes what is being optimized, or what a row *is*. A CV0 score and a CV00 score are different quantities; `min_trial_acc` changes which trials are in the universe at all (§6); `simulate` makes the row synthetic. Mixing rows across any of these is a category error. |
-| **Search policy** | `trial_replication`, `config_replication`, `replicate_every`, `contender_z`, `n_random_init` | Each changes the *trajectory* the search takes, not the interpretation of any row it produces. A row written under `config_replication = 2` says exactly what the same row would say under 3: this configuration scored this correlation on this trial under this scheme. |
+| **Search policy** | `trial_replication`, `config_replication`, `replicate_every`, `contender_z` | Each changes the *trajectory* the search takes, not the interpretation of any row it produces. A row written under `config_replication = 2` says exactly what the same row would say under 3: this configuration scored this correlation on this trial under this scheme. |
 
 `settings$run_identity` chooses which half defines a run.
 
 - **`"target"`** (the default) — the five target keys. Policy can be retuned on a live run
   without starting a new one, so evidence accumulates on one target while the method improves.
   This is the reading for *"keep nudging toward a better configuration on this domain."*
-- **`"experiment"`** — all ten. Each policy is its own run, so a trajectory is always the
+- **`"experiment"`** — all nine. Each policy is its own run, so a trajectory is always the
   product of a single policy and a measured churn series is never a blend of two schedules.
   This is the reading for *"compare search policies against each other."*
 
@@ -1437,14 +1400,14 @@ chosen; it is recorded here, and in `BUILD_CHANGES` itself, rather than silently
 
 ### The remaining misfits
 
-`n_random_init` was the clearest misfit in the policy half even before the switch existed,
-because the thing it gates is already spent: Phase 3 fires on `n_scored < n_random_init`, a
-one-time test against a cumulative count, so raising it on a mature run changes nothing at all.
-"Restart exploration on a mature target" needs a persistent exploration *rate*, which is what
-`reference_every` now is (§5 Phase 3b, §11).
+`n_random_init` used to sit in the policy half and was its clearest misfit, because the thing it
+gated was already spent: it fired on `n_scored < n_random_init`, a one-time test against a
+cumulative count that a pre-populated slice satisfies on step one. It has been removed outright;
+`n_random_reference_configs` (§5 Phase 1c) is the budget that replaced it, counted on tagged
+random draws rather than on scored configurations of any origin (LESSONS #46).
 
 Four settings that decide what is in play sit outside both signatures: `contender_rule`,
-`resolution_delta`, `sd_config_source` and `reference_every`. Under `"target"` so does
+`resolution_delta`, `sd_config_source` and `n_random_reference_configs`. Under `"target"` so does
 `contender_z`, which means the whole selection rule is now re-tunable in place — which is the
 point, and also the thing to be careful about, since two stretches of one run's history can have
 been selected under different rules with nothing in the row to say so. `evals.source` records

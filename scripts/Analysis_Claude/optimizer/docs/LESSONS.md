@@ -930,7 +930,7 @@ feeding it back as a prior closes a loop that looks like convergence from the in
 not a better estimator — it is a sample that the decision did not choose.
 
 **Lives in.** `R/optimizer.R::.reference_hashes`, `.reference_sd_config`, `.blup_scores`
-(`sd_config_pin`), `settings.R::sd_config_source`/`reference_min_configs`,
+(`sd_config_pin`), `settings.R::sd_config_source`/`n_random_reference_configs`,
 `dev/sweep_contender_rule.R`, SEARCH_ALGORITHM §11.
 
 ### 41. The contender bar was a point estimate, so a lucky singleton could evict the leader
@@ -1063,7 +1063,7 @@ estimate is 0.0517; pinning that resolved its contender set to **2 configuration
 after 2964 evaluations. The pipeline was working exactly as designed and the answer was absurd.
 
 **Cause.** The reference estimate becomes a *fixed* prior, and nothing anywhere allows for its
-own uncertainty. It is fitted on as few as `reference_min_configs` = 20 configurations, and the
+own uncertainty. It is fitted on as few as `n_random_reference_configs` = 20 configurations, and the
 floor counts **configurations**, not rows. `e7517df121d5` had 37 usable rows across 24 reference
 configurations — 1.5 rows each — which is enough to run a crossed fit and not nearly enough to
 estimate a variance component from it.
@@ -1108,7 +1108,7 @@ precisely the thrashing §7 exists to stop. It also meant the conclusion above w
 single lucky draw: repeated eight times on the full store, that build refused `e7517df121d5`
 once. The draws are now seeded from a hash of the reference configurations and the caller's RNG
 stream is restored on exit, so the verdict is a function of the evidence and changes only when
-the evidence does. Separately, the subsample size was `max(reference_min_configs, 2n/3)`, which
+the evidence does. Separately, the subsample size was derived from the acceptance threshold, which
 with 24 configurations and a floor of 20 could drop only four — the probe was weaker than the
 one the threshold was calibrated against. It is now `max(12, ceil(2n/3))`, independent of the
 acceptance floor.
@@ -1180,10 +1180,10 @@ a642e32fc706  25SVREC_CV0  24 tr | slice  1287 cfgs | first seen BEFORE run star
 ```
 
 `n_scored` was past 25 on step one of every run. The randomly-drawn population was then left to
-`reference_every`, which is itself applied only to the steps that reach Phase 3b — 168 draws in
-14,106 rows, 1 in 84 rather than 1 in 20, because Phase 2's unrationed `config_replication`
-floor returns before Phase 3b is reached and took 76% of the steps. Four of six domains held 3, 5, 7 and 12 randomly-drawn configurations against a
-`reference_min_configs` of 20, so `.reference_sd_config()` declined, shrinkage fell back to the
+a persistent exploration rate, which was itself applied only to the steps that got past
+replication — 168 draws in 14,106 rows, 1 in 84 rather than the stated 1 in 20, because Phase 2's
+unrationed `config_replication` floor returns first and took 76% of the steps. Four of six domains
+held 3, 5, 7 and 12 randomly-drawn configurations against a target of 20, so `.reference_sd_config()` declined, shrinkage fell back to the
 fit's own `sd_config`, two of those fits returned **0.0000**, and every configuration in those
 domains tied at the grand mean. The holdout test then drew its "top" 20 configurations at random
 from 1,281 and 2,621 exact ties.
@@ -1197,14 +1197,39 @@ nothing: the gate was already satisfied before the run began.
 budget is denominated in. Here the budget was "random draws" and the condition was "scored
 configurations", and nothing in the store distinguished a draw from an inherited acquisition
 until `source` was added (#38). Had the gate counted what it spends — which is what
-`.reference_hashes(tagged_only = TRUE)` now does — the inheritance would have been visible as
-soon as the column existed, rather than two months later in a holdout result nobody could read.
+`.reference_hashes()` now does — the inheritance would have been visible as soon as the column
+existed, rather than two months later in a holdout result nobody could read.
 
 A second-order one: the fix is a *preamble*, and a preamble defers everything behind it. Phase 1c
 holds back the `config_replication` floor, the seeds' second evaluation included, for its ~80
 evaluations. Three tests asserting later phases on small fixtures failed on exactly that, which
-is why `reference_max_configs = 0` exists.
+is why `n_random_reference_configs = 0` turns the gate off.
 
-**Lives in.** `R/optimizer.R::.reference_step` (Phase 1b/1c), `settings.R::reference_max_configs`
-/ `reference_only`, `tests/test_reference_gate.R`, `tests/test_reference_only.R`,
-SEARCH_ALGORITHM §5 Phase 1c and §11.
+**The second pass (2026-12-27): one number, counted on what the estimate needs.** The first fix
+kept the machinery it replaced, so four mechanisms coexisted — `n_random_init` (never fired,
+zero rows ever), a persistent `reference_every` rate (1 in 84 of real steps, see above), the
+Phase 1c gate, and `reference_only`. Two further things were wrong with the gate itself:
+
+- It was a floor *and* a cap, `reference_min_configs` and `reference_max_configs`, with a
+  draw-while-declined loop between them. That loop never ran, and the one slice it was built for
+  — 24-trial MSU/Big6 CV00 — is a slice where no number of draws helps: 33 reference
+  configurations, `sd_config` fitted at 0 on both the reference population and all 2,656
+  configurations, 68% of the stability draws at the boundary.
+- The gate counted configurations *drawn*; `.reference_sd_config()` requires that many with a
+  *usable score*. At a ~9% infeasible rate the gate could stop at 20 drawn while the estimator
+  saw 18 usable and declined — which is the whole reason the loop was needed.
+
+So: one setting, `n_random_reference_configs` (20), counted on tagged draws **with a usable
+score**, no cap and no loop. The arrival-order fallback in `.reference_hashes()` went too: on a
+store of overlapping runs it named whichever configurations arrived first, surrogate-chosen ones
+included, which is the same error one level down. `n_random_init` was deleted outright, including
+from `.RUN_SIGNATURE_KEYS_POLICY`; under the default `run_identity = "target"` that rotates no
+existing `run_id`, and all ten stored runs recorded `"target"`.
+
+**Generalise, again.** Having fixed a predicate, delete the thing it replaced. Four overlapping
+mechanisms for one job meant the live one could not be read off the code, and three of the four
+had never spent an evaluation.
+
+**Lives in.** `R/optimizer.R::.reference_step` (Phase 1b/1c) and `::.reference_hashes`,
+`settings.R::n_random_reference_configs` / `reference_only`, `tests/test_reference_gate.R`,
+`tests/test_reference_only.R`, SEARCH_ALGORITHM §5 Phase 1c and §11.
