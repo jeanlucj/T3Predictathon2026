@@ -46,7 +46,9 @@ for a in "$@"; do
   case "$a" in
     --check) mode=check ;;
     --init)  mode=init ;;
-    -h|--help) sed -n '2,26p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    # The whole leading comment block, not a line range: a range goes stale the moment the
+    # header grows and truncates the help mid-sentence.
+    -h|--help) awk 'NR>1 && /^#/ { print; next } NR>1 { exit }' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) args+=("$a") ;;
   esac
 done

@@ -691,10 +691,84 @@ OPTIMIZER_REFERENCE_ONLY=1 OPTIMIZER_DOMAIN_SETTINGS=settings.local.24Crk_CV0.R 
 - Run it **per setting**, like any other domain work: one export per `settings.local.XYZ.R`.
 - Check it landed with `source=random_reference` in the iteration log, then with the estimator
   line in `report.md` — `shrunk on sd_config X from the reference population` is the pass.
+- That is the **one-setting, by-hand** form, for a domain you are already sitting in front of.
+  For several domains as a batch job, use the campaign below.
 
 **`t3multi` and `t3opt` must not run together.** Both want the same node-local store, and
 because the job names differ — deliberately, so neither queues behind the other — nothing stops
 you submitting both. `squeue -u "$USER"` first.
+
+### Reference-only campaigns — `container/submit_reference.sh`
+
+Several domains repaired in one batch job: the same driver as a multi-setting plan, its own
+plan file, no holdout tests, and every step after the seeds a random draw.
+
+``` bash
+ssh ceres
+cd <clone>/scripts/Analysis_Claude/optimizer
+git pull                                    # the script and tools/plan_multiple.R travel by git
+squeue -u "$USER"                           # t3opt must NOT be running: same node-local store
+./container/submit_reference.sh --check     # preflight; submits nothing
+./container/submit_reference.sh             # submits, with --time computed from the plan
+```
+
+It is a thin wrapper — `submit_multiple.local.sh` with five things set:
+
+| | |
+|---|---|
+| `MULTIPLE_SETTINGS` | the plan, `multiple_settings.reference.R` (`PLAN_NAME=` selects another) |
+| `MULTI_SKIP_HOLDOUT=1` | no holdout test after each setting, and no 24 h reserve held back |
+| `OPTIMIZER_REFERENCE_ONLY=1` | draw, never search |
+| `APPTAINERENV_OPTIMIZER_REFERENCE_ONLY=1` | the same, where the site defaults apptainer to `--cleanenv` |
+| `--time=<computed>` | from the plan, via `tools/plan_multiple.R --time-needed` |
+
+**The plan does not arrive by `git pull`.** `multiple_settings.*.R` is gitignored for the same
+reason `settings.local.*.R` is — it describes one campaign, not the method — so copy it to the
+cluster yourself, or write a starter with `./container/submit_reference.sh --init` and edit it.
+`--check` names it if it is missing, along with the other gitignored prerequisites, rather than
+letting sbatch find out. Each setting needs `holdouts` in the plan even though this campaign
+skips them: `tools/plan_multiple.R` requires the field.
+
+**The allocation is computed from the plan, not defaulted.** Three numbers in the plan decide it:
+
+| | |
+|---|---|
+| `days_per_setting` | the optimization window, per setting (`days =` overrides it for one) |
+| `barrier_hours` | allowance per setting for the **stop barrier** |
+| `max_wall_days` | the site ceiling, 21 on Ceres. A plan needing more is refused, not submitted |
+
+The barrier is the term people leave out. At the end of each window the driver touches the stop
+file and then waits for every worker to finish the evaluation it is *inside* — `run_workers.sh`
+ends in `wait`, so this is a hard barrier — and that wait is the maximum over the workers in
+flight. The duration tail is long: on 0.9.0 rows a median evaluation takes 9 minutes, 99% finish
+within 6.3 h, 99.9% within 34 h, and the longest ran 252 h. On 2026-12-17 a campaign of four
+settings at 0.5 d each was submitted into a flat 24 h: the first window ran its 12 h, **one
+worker then held the barrier for a further 8.25 h** finishing a 22 h evaluation, and the driver
+refused to start setting 2 with under `MULTI_MIN_OPT_HOURS` left. One of four settings ran.
+
+Ask for the arithmetic before committing a job to it:
+
+``` bash
+Rscript tools/plan_multiple.R --file=multiple_settings.reference.R --skip-holdout --time-needed
+#   windows     : 2.00 d (0.5 + 0.5 + 0.5 + 0.5)
+#   stop barrier: 4.00 d (24 h x 4 settings)
+#   holdouts    : 0.00 d  (skipped)
+#   total       : 6.00 d, against a 21 d ceiling
+#   6-00:00:00
+```
+
+Only that last line goes to stdout, so the submit script reads it directly; everything else is
+stderr. When the total will not fit, it exits non-zero and prints which of `days_per_setting`,
+the number of settings or `barrier_hours` would make it fit — and `submit_reference.sh` then
+submits nothing. A `--time` you pass yourself still wins, with a warning when it is shorter.
+
+**Budget** ~80 evaluations per setting: ~4 per reference configuration to clear
+`reference_min_configs` = 20 from a standing start.
+
+Watching and stopping is the same as any plan — job name `t3multi`,
+`$OPTIMIZER_HOME/logs/multi-<jobid>.out`, `state/STOP_PLAN` to end it gracefully at the next
+boundary. It passed when `report.md` for that domain says `shrunk on sd_config X from the
+reference population` instead of `shrunk on the FITTED sd_config`.
 
 ### Filling the wizard indices
 
